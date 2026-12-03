@@ -13,7 +13,16 @@ import os
 
 SPLIT_NAMES = ("train", "val", "test", "holdout_building", "holdout_year", "holdout_station")
 
-def load_split_manifests(paths, validate=True):
+def load_split_manifests(paths, validate=True)-> dict[str, pd.DataFrame]:
+    """
+    Loads the manifest for each split from its respective directory.
+    Args:
+        paths: path to the split files
+        validate: wether the manifest should be vlalidate before being returend. Only works with clean_manifest_realized
+
+    Returns: manifests
+    """
+
     out = {}
     for name, p in paths.items():
         p = Path(p)
@@ -23,7 +32,13 @@ def load_split_manifests(paths, validate=True):
         return validate_split_manifests(out)
     return out
 
-def validate_split_manifests(split_dfs):
+def validate_split_manifests(split_dfs: dict[str, pd.DataFrame])->dict[str, pd.DataFrame]:
+    """
+    Additional validation steps that couldnt be done at the time of manifest creation since the required data
+    only gets drawn with the simulation. Doesnt change anything in the underlying df
+    Args:
+        split_dfs: a dict of the different manifests
+    """
     missing = {"train", "val", "test"} - set(split_dfs)
     assert not missing, f"missing required splits: {missing}"
     unknown = set(split_dfs) - set(SPLIT_NAMES)

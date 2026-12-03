@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-from src.Diffusion1d import sample1d, sample_year
+from src.Diffusion import sample1d, sample_year
 from src.DataSets import apply_scaler, invert_scaler, scale_dynamic, split_windows
 from tqdm.auto import tqdm
 
@@ -14,12 +14,11 @@ def original_units(x, scaler, norm):
     return (invert_scaler(x, scaler) *norm).cpu().numpy()
 
 
-
-
 @torch.inference_mode()
 def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, batch_size=32,
                      sampler="dpm", num_steps=50, seed=0, clip_range="auto",keep=None, device="cuda"):
     cfg = pipe.cfg
+    #todo boolean flag for validation sample
     length = cfg.window_length
     n_trgt_cols = len(cfg.target_cols)
     n_dyn = len(cfg.dynamic_cond_cols)

@@ -1,22 +1,28 @@
-import torch
-from tqdm.auto import tqdm
-import hashlib, json, os
 from datetime import datetime
-from pathlib import Path
-from src.Diffusion1d import p_losses
+from src.Diffusion import p_losses
 from ema_pytorch import EMA
 from torch.optim import Adam
-from src.Diffusion1d import Unet1D
-from src.Diffusion2d import Unet2D
+from src.Unet1d import Unet1D
+from src.Unet2d import Unet2D
 from src.DataSets import *
 from src.DataSplitting import *
+from src.DiT import DiT1d
 
+MODELS = {"Unet1d": Unet1D, "Unet2d": Unet2D, "DiT": DiT1d}
+
+MODEL_PARAM_DEFAULTS = {"Unet1d": dict(dim=64, dim_mults=(1, 2, 4), resnet_block_groups=8, mid_attn="full", level_attn="none"),
+                        "Unet2d": dict(dim=64, dim_mults=(1, 2, 4), resnet_block_groups=8, mid_attn="full", level_attn="none"),
+                        "DiT": dict(hidden_size=256, depth=6, num_heads=8, patch_size=15,mlp_ratio=4.0, dropout=0.0, out_conv=True),
+}
 
 def build_model(cfg, device):
     cfg = dict(cfg)
-    cfg["dim_mults"] = tuple(cfg["dim_mults"])
     model_type = cfg.pop("model_type", "1d")
-    cls = {"1d": Unet1D, "2d": Unet2D}[model_type]
+    if "dim_mults" in cfg:
+        cfg["dim_mults"] = tuple(cfg["dim_mults"])
+    if model_type not in MODELS:
+        raise ValueError(f"unknown model_type {model_type!r}, choose from {list(MODELS)}")
+    cls = MODELS[model_type]
     return cls(**cfg).to(device)
 
 def build_optimizer(model, cfg):
@@ -133,19 +139,18 @@ def make_run_dir(config, root="outputs/runs", experiment=None):
     (run_dir / "config.json").write_text(json.dumps(config, indent=2, default=str))
     return run_dir
 
-def make_model_cfg(pipe, model_type= "1d", dim=64, dim_mults=(1,2,4), mid_attn="full",
-                   level_attn="none", use_day_index=False):
+def make_model_cfg(pipe, model_type="1d", use_day_index=False, **model_params):
+    if model_type not in MODEL_PARAM_DEFAULTS:
+        raise ValueError(f"unknown model_type {model_type!r}, choose from {list(MODEL_PARAM_DEFAULTS)}")
+
     model_cfg = dict(
         model_type = model_type,
-        dim=dim,
-        dim_mults=dim_mults,
-        resnet_block_groups=8,
-        mid_attn=mid_attn,
-        level_attn=level_attn,
-        use_day_index=use_day_index,
-        steps_per_day=pipe.cfg.steps_per_day,
-        **pipe.model_kwargs(),
-    )
+        use_day_index = use_day_index,
+        steps_per_day = pipe.cfg.steps_per_day,
+        ** {**MODEL_PARAM_DEFAULTS[model_type], **model_params},
+        ** pipe.model_kwargs(),
+        )
+
     if model_type == "2d":
         model_cfg["n_days"] = pipe.cfg.window_days
     return model_cfg
@@ -166,9 +171,12 @@ def save_checkpoint(path, *, model, ema, optimizer, epoch, global_step, config, 
 
 def load_checkpoint(path, model=None, ema=None, optimizer=None, map_location="cpu"):
     ckpt = torch.load(path, map_location=map_location, weights_only=False)
-    if model is not None:     model.load_state_dict(ckpt["model"])
-    if ema is not None:       ema.load_state_dict(ckpt["ema"])
-    if optimizer is not None: optimizer.load_state_dict(ckpt["optimizer"])
+    if model is not None:
+        model.load_state_dict(ckpt["model"])
+    if ema is not None:
+        ema.load_state_dict(ckpt["ema"])
+    if optimizer is not None:
+        optimizer.load_state_dict(ckpt["optimizer"])
     return ckpt
 
 

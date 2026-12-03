@@ -1,5 +1,5 @@
 from pathlib import Path
-
+from collections.abc import Iterable
 import pandas as pd
 import ast
 import numpy as np
@@ -12,14 +12,26 @@ RESULTS_DIR = r"DataPreparation/Generation/Generation"
 test_path = r"Generation/Generation/run_000013.h5"
 MANIFEST_PATH = r"DataPreparation/Generation/manifest.parquet"
 
-def get_realized_manifest(results_dir: Path):
+def get_realized_manifest(results_dir: Path)->pd.DataFrame | pd.Series:
+    """
+    Creates a new Manifest df based on the parameters in the h5 files. Main difference to the initial manifest df
+    is that things like appliances, and weatherfiles are added which werent known before the actual simulation.
+    Args:
+        results_dir: Path to the h5 files per split
+    """
     completed_runs = results_dir.glob("*_run_*.h5")
     dfs = [pd.read_hdf(run, key="params") for run in tqdm(completed_runs)]
     realised_manifest = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
     realised_manifest = realised_manifest.sort_values(by=["seed"]).reset_index(drop=True)
     return realised_manifest
 
-def add_appliance_shares(manifest):
+def add_appliance_shares(manifest:pd.DataFrame)-> tuple[pd.DataFrame, list]:
+    """
+    For the conditioning the per unique appliance its share existing in the building is calculated. 1 col per appliance.
+    Since all housholds draw from the same pool of appliances there is a finite amount and the share can be calcualted.
+    Args:
+        manifest: manifest for which the share cols should be added
+    """
     manifest = manifest.copy()
     apls_per_run = manifest["appliances"].map(lambda s: ast.literal_eval(s) if isinstance(s, str) else s)
     assert manifest["n_apartments"].sum() == apls_per_run.apply(len).sum()
@@ -28,10 +40,15 @@ def add_appliance_shares(manifest):
     shares = pd.DataFrame(
         {f"apl_{a}": apls_lists.apply(lambda fulllist: sum(a == apl for apl in fulllist)) / apls_per_run.apply(len) for a in unique_apls}, index=manifest.index,
     )
-
     return  pd.concat([manifest, shares], axis=1), unique_apls
 
-def add_appliance_counts(df):
+def add_appliance_counts(df: pd.DataFrame)->pd.DataFrame:
+    """
+    Calculates the amount of appliances per building and the average count of appliances per flat.
+    These values are used in the desc analysis.
+    Args:
+        df: manifest for which the appliance counts should be calculated
+    """
     df = df.copy()
     apls_per_run = df["appliances"].map(lambda s: ast.literal_eval(s) if isinstance(s, str) else s)
     df["appliances_per_apartment"] = apls_per_run.map(lambda apartments: [len(appliances) for appliances in apartments])
@@ -39,7 +56,13 @@ def add_appliance_counts(df):
     df["mean_appliances_per_apartment"] = df["total_appliances"] / df["n_apartments"]
     return df
 
-def per_apartment_loads(df):
+def per_apartment_loads(df: pd.DataFrame)->pd.DataFrame:
+    """
+    Calculates different statistics of the elec Loads of a building. These are used in the desc analysis to acertain
+    the impact of appliances.
+    Args:
+        df:
+    """
     df = df.copy()
     df["elec_min_per_apartment"] =df["elec_min"] / df["n_apartments"]
     df["elec_max_per_apartment"] =df["elec_max"] / df["n_apartments"]
@@ -60,7 +83,15 @@ def per_apartment_loads(df):
     return df
 
 
-def clean_list_cols(realized_manifest: pd.DataFrame, planned_manifest: pd.DataFrame):
+def clean_list_cols(realized_manifest: pd.DataFrame, planned_manifest: pd.DataFrame)->pd.DataFrame:
+    """
+    Unifies columns n_persons and appliances in the manifest that consist of nested list. The new columns are
+    either a single values are a single list making them easier to work with.
+    Args:
+        realized_manifest:
+        planned_manifest:
+    """
+
     # sum persons
     realized_manifest["n_persons"] = realized_manifest["n_persons"].apply(lambda x: ast.literal_eval(x) if isinstance(x, str) else x)
     realized_manifest["n_persons_sum"] = realized_manifest["n_persons"].apply(sum)
@@ -72,7 +103,13 @@ def clean_list_cols(realized_manifest: pd.DataFrame, planned_manifest: pd.DataFr
     return realized_manifest
 
 
-def manifest_distribution(manifest: pd.DataFrame):
+def manifest_distribution(manifest: pd.DataFrame)->None:
+    """
+    Calculates and plot distribution and statistics of the different parameters. Only used for a
+    quick check after data generation
+    Args:
+        manifest: manifest to check
+    """
     manifest = manifest.copy()
     manifest["n_persons"] = manifest["n_persons"].apply( lambda x: ast.literal_eval(x) if isinstance(x, str) else x)
     manifest["n_persons_sum"] = [sum(x) for x in manifest["n_persons"]]
@@ -210,6 +247,13 @@ def manifest_distribution(manifest: pd.DataFrame):
 
 
 def comp_manifests(planned_manifest: pd.DataFrame, realised_manifest: pd.DataFrame)->None:
+    """
+    Compares the planned and the realized manifest to make sure there are no discrepancies between the planned
+    parameters and the actually used parameters.
+    Args:
+        planned_manifest:
+        realised_manifest:
+    """
     planned_manifest = planned_manifest.copy()
     realised_manifest = realised_manifest.copy()
 
@@ -287,7 +331,17 @@ WINTER_MONTHS = [10, 11, 12, 1, 2, 3]
 PARAM_COLS = ["buildingType", "buildingAgeBin", "surrounding", "climateRegion","year_type", "future", "seed", "state_seed"]
 DT_HOURS = 1 / 60
 
-def _run_info(run, ts, params, load_cols, total_persons, a_ref) -> dict:
+def _run_info(run: Path, ts: pd.DataFrame, params: pd.DataFrame, load_cols: Iterable[pd.DataFrame], total_persons: int, a_ref: float | int) -> dict:
+    """
+    Helper function that calculates general stats for each run and its parameters as well for the Temperature Timeseries.
+    Args:
+        run: Path to one individual run
+        ts: timeseries df from the run
+        params: parameter df from the run
+        load_cols: the energy domains elec, sh, dhw
+        total_persons: total number of persons
+        a_ref: total living area
+    """
     occ = ts[OCC_COL]
     g = occ.groupby(occ.index.date)
     info = {
@@ -312,6 +366,18 @@ def _run_info(run, ts, params, load_cols, total_persons, a_ref) -> dict:
     return info
 
 def _yearly_stats(load, occ, total_persons, a_ref, freq="1min") -> dict:
+    """
+    Calculates yearly stats for a run over different energy domains
+    Args:
+        load:
+        occ:
+        total_persons:
+        a_ref:
+        freq:
+
+    Returns:
+
+    """
     night = load[(load.index.hour >= 1) & (load.index.hour < 5)]
     dt_hours = pd.Timedelta(freq) / pd.Timedelta("1h")
     annual_energy = load.sum() * dt_hours

@@ -524,12 +524,15 @@ def predict_noise(model, x,t,static_cat, static_cont, static_bool, dyn, cond=Non
 
     if keep is None:
         keep = cond.keep_all(static_cat, 1.0)
+    #conditioned
     dyn1, static_cat1, static_cont1, static_bool1 = cond.apply(dyn, static_cat, static_cont, static_bool, keep)
     eps_cond = model(x,t, static_cat1, static_cont1, static_bool1, dyn1)
     if scale == 1.0:
         return eps_cond
+    # unconditioned
     dyn2, static_cat2, static_cont2, static_bool2 = cond.apply(dyn, static_cat, static_cont, static_bool, cond.keep_all(static_cat, 0.0))
     eps_uncond = model(x,t, static_cat2, static_cont2, static_bool2, dyn2)
+    # Classifier Free Guidance Formula
     return eps_uncond + scale*(eps_cond-eps_uncond)
 
 
@@ -543,7 +546,7 @@ def compute_channel_minmax(dataloader, n_channels, key="target", channel_dim=1, 
         x = batch[key].float().cpu()
         lo = torch.minimum(lo, x.amin(dim=reduce_dims))
         hi = torch.maximum(hi, x.amax(dim=reduce_dims))
-
+    #todo compare with the min max values from stats.json
     return lo.view(1, -1, 1), hi.view(1, -1, 1)
 
 @torch.inference_mode()

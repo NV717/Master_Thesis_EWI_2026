@@ -25,7 +25,7 @@ class DataConfig:
     context_dropout: float = 0.0
     context_noise: float = 0.0
     buffer_size: int = 4096
-    strat_cols: list = field(default_factory=lambda: ["buildingType", "buildingAgeBin"])
+    strat_cols: list = field(default_factory=lambda: ["buildingType", "buildingAgeBin"]) #todo check wether this is still need after the reworked data
     split_dirs: dict = field(default_factory=dict)
     stats_dir: str = "../data/stats/scalerstats"
     cond_groups: dict = field(default_factory=dict)
@@ -59,6 +59,7 @@ class DataConfig:
     @property
     def n_dyn_cond_cols(self):
         return len(self.dynamic_cond_cols) + (2 if self.use_season else 0) + self.n_context
+
 
     def to_dict(self):
         return json.loads(json.dumps(asdict(self), default=str))

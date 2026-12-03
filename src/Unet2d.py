@@ -4,16 +4,13 @@ from torch import nn
 import torch.nn.functional as F
 from functools import partial
 from einops import rearrange, reduce
-from einops.layers.torch import Rearrange
 
-from src.Diffusion1d import exists, default, Residual,SinusoidalPositionEmbeddings, StaticConditionEmbedder,DiffusionSchedule, BETA_SCHEDULES,p_losses, predict_noise, p_sample, p_sample_loop, sample_dpm, sample1d, sample_year,compute_channel_minmax
-
+from src.Diffusion import exists, default, SinusoidalPositionEmbeddings, StaticConditionEmbedder
+from src.Unet1d import Residual
 
 '''The general Layout was based on the DDPM Pytorch implementation from https://huggingface.co/blog/annotated-diffusion
 and https://github.com/lucidrains/denoising-diffusion-pytorch. Some helper functions and the noise schedule were adopted as is while the Rest
 was heavily modified for 1d timeseries use'''
-
-
 
 # def Upsample2d(dim, dim_out=None):
 #     return nn.Sequential(
@@ -21,10 +18,11 @@ was heavily modified for 1d timeseries use'''
 #         nn.Conv2d(dim, default(dim_out, dim), 3, padding=1),
 #     )
 #
-#
+
 # def Downsample2d(dim, dim_out=None):
 #     return nn.Conv2d(dim, default(dim_out, dim), kernel_size=4, stride=2, padding=1)
 #
+# todo check difference between halfed downsampling and full downsampling
 def Downsample2d(dim, dim_out=None):
     return nn.Conv2d(dim, default(dim_out, dim),
                      kernel_size=(3, 4), stride=(1, 2), padding=(1, 1))
@@ -39,6 +37,7 @@ class WeightStandardizedConv2d(nn.Conv2d):
     def forward(self,x):
         eps = 1e-5 if x.dtype == torch.float32 else 1e-3
         weight = self.weight
+        #todo simplify einops notation
         mean = reduce(weight, "o ... -> o 1 1 1", "mean")
         var = reduce(weight, "o ... -> o 1 1 1", partial(torch.var, unbiased=False))
         normalized_weight = (weight - mean) * (var + eps).rsqrt()
@@ -52,7 +51,6 @@ class WeightStandardizedConv2d(nn.Conv2d):
             self.dilation,
             self.groups,
         )
-
 
 class Block2d(nn.Module):
     def __init__(self, dim, dim_out, groups=8):
@@ -71,7 +69,6 @@ class Block2d(nn.Module):
 
         x = self.act(x)
         return x
-
 
 class ResnetBlock2d(nn.Module):
     def __init__(self,dim,dim_out,*,time_emb_dim=None,groups=8):
@@ -330,9 +327,3 @@ class Unet2D(nn.Module):
 
         x = self.final_block(x, t)
         return self.final_conv(x).reshape(b, self.channels, length)
-
-
-
-
-
-
