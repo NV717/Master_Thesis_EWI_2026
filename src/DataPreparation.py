@@ -7,6 +7,7 @@ from tqdm.auto import tqdm
 import matplotlib.pyplot as plt
 from scipy.signal import find_peaks
 import pingouin as pg
+from itertools import product
 
 RESULTS_DIR = r"DataPreparation/Generation/Generation"
 test_path = r"Generation/Generation/run_000013.h5"
@@ -27,7 +28,7 @@ def get_realized_manifest(results_dir: Path)->pd.DataFrame | pd.Series:
 
 def add_appliance_shares(manifest:pd.DataFrame)-> tuple[pd.DataFrame, list]:
     """
-    For the conditioning the per unique appliance its share existing in the building is calculated. 1 col per appliance.
+    For the conditioning per unique appliance its share existing in the building is calculated. 1 col per appliance.
     Since all housholds draw from the same pool of appliances there is a finite amount and the share can be calcualted.
     Args:
         manifest: manifest for which the share cols should be added
@@ -58,7 +59,7 @@ def add_appliance_counts(df: pd.DataFrame)->pd.DataFrame:
 
 def per_apartment_loads(df: pd.DataFrame)->pd.DataFrame:
     """
-    Calculates different statistics of the elec Loads of a building. These are used in the desc analysis to acertain
+    Calculates different statistics of the elec Loads of a building. These are used in the desc analysis to ascertain
     the impact of appliances.
     Args:
         df:
@@ -333,7 +334,8 @@ DT_HOURS = 1 / 60
 
 def _run_info(run: Path, ts: pd.DataFrame, params: pd.DataFrame, load_cols: Iterable[pd.DataFrame], total_persons: int, a_ref: float | int) -> dict:
     """
-    Helper function that calculates general stats for each run and its parameters as well for the Temperature Timeseries.
+    calculates general stats for each run and its parameters as well for the Temperature Timeseries and checks for Nan values and
+    invalid values like negativ loads
     Args:
         run: Path to one individual run
         ts: timeseries df from the run
@@ -365,17 +367,27 @@ def _run_info(run: Path, ts: pd.DataFrame, params: pd.DataFrame, load_cols: Iter
     info.update({c: params[c] for c in PARAM_COLS if c in params.index})
     return info
 
-def _yearly_stats(load, occ, total_persons, a_ref, freq="1min") -> dict:
+def _yearly_stats(load: pd.Series | pd.DataFrame, occ: pd.Series | pd.DataFrame, total_persons: int, a_ref: int, freq: str="1min") -> dict:
     """
-    Calculates yearly stats for a run over different energy domains
+    Calculates yearly stats like annual energy sum, quantiles etc. for a run over different energy domains.
+
     Args:
-        load:
-        occ:
-        total_persons:
-        a_ref:
-        freq:
+        load: load timeseries
+        occ: occupancy timeseries
+        total_persons: number of total occupants
+        a_ref: nominal living area
+        freq: time resolution of the input timeseries
 
     Returns:
+        dict with the following entries:
+        sum_yearly: annual total energy sum
+        sum_yearly_per_occ: annual total energy sum per occupant
+        sum_yearly_per_a_ref: annual total energy sum per m² living area
+        maximum, minimu, mean, quantiles,
+        mean_01_05: the mean only during night hours 01:00 - 05:00
+        load_factor: the ratio between averag and max load, used to describe how "spiky" a load profile is
+        tou (time of use): the 30min slot of a day with the highest load for entire year, sommer and winter
+        unocc: amount of load peaks while occupacy is 0, used later for model evaluation since diffusion models sometimes have peaks during zero occupancy
 
     """
     night = load[(load.index.hour >= 1) & (load.index.hour < 5)]
@@ -396,26 +408,40 @@ def _yearly_stats(load, occ, total_persons, a_ref, freq="1min") -> dict:
         "mean_01_05": night.mean(),
         "load_factor": load.mean() / load.max() if load.max() > 0 else np.nan,
     }
-
+    # time of use
     half = load.resample("30min").mean()
     winter = half.index.month.isin(WINTER_MONTHS)
     for label, series in {"": half, "_winter": half[winter], "_summer": half[~winter]}.items():
         res[f"tou{label}"], res[f"tou{label}_share"] = tou_parameter(series)
-
+    # peaks during 0 occupancy
     unocc = peaks_without_occupancy(load, occ, freq=freq, prominence=0.075, plat_min_abs=0.05)
     res.update(unocc)
 
     return res
 
-def _daily_stats(load, offday,freq="1min") -> list[dict]:
+def _daily_stats(load: pd.Series | pd.DataFrame, offday: pd.Series | pd.DataFrame,freq: str="1min") -> list[dict]:
+    """
+    Calculates average daily stats like average daily max, mean etc. as well as amount of peaks and plateaus for a run over different energy domains.
+    Args:
+        load: load timeseries
+        offday: offday timeseries in daily resolution i.e. wether day is a weekday or a offdday(weekend / holiday) as a timeseries
+        freq: time resolution of the input timeseries
+
+    Returns:
+        list of dictionaries one entry for all, weekday, offday with entries:
+        metrics avg and std for max, min, mean, qunatiles (also for excluded 0 values (non zero nz)
+        loadfactor,
+        peaks,
+        plateaus,
+        ramprates
+    """
     g = load.groupby(load.index.date)
-    d_max, d_mean = g.max(), g.mean()
     pps = peak_plateau_ramp_stats(load, freq=freq)
     g_without_zero = load.where(load != 0).groupby(load.index.date)
     all_daily = {
-        "max": d_max,
+        "max": g.max(),
         "min": g.min(),
-        "mean": d_mean,
+        "mean": g.mean(),
         "max_nz": g_without_zero.max(),
         "min_nz": g_without_zero.min(),
         "mean_nz": g_without_zero.mean(),
@@ -427,7 +453,7 @@ def _daily_stats(load, offday,freq="1min") -> list[dict]:
         "p10": g.quantile(0.10),
         "p95": g.quantile(0.95),
         "p99": g.quantile(0.99),
-        "load_factor": (d_mean / d_max).where(d_max > 0),
+        "load_factor": (g.mean() / g.max()).where(g.max() > 0),
         **{k: v for k, v in pps.items()},
     }
 
@@ -443,7 +469,16 @@ def _daily_stats(load, offday,freq="1min") -> list[dict]:
         rows.append(row)
     return rows
 
-def _hourly_profile(load, offday_minutes) -> list[dict]:
+def _hourly_profile(load: pd.Series | pd.DataFrame, offday_minutes:  pd.Series | pd.DataFrame) -> list[dict]:
+    """
+Calculates mean load per hour of a day for a run over different energy domains.
+    Args:
+        load: load timeseries
+        offday_minutes: offday timeseries in original resolution
+
+    Returns:
+        list of dictionaries one entry for all days, weekday, offday with entries:
+    """
     groups = {
         "all": load,
         "weekday": load[~offday_minutes],
@@ -454,8 +489,6 @@ def _hourly_profile(load, offday_minutes) -> list[dict]:
         profile = s.groupby(s.index.hour).mean()
         rows.append({"day_type": day_type, **{f"h{h:02d}": v for h, v in profile.items()}})
     return rows
-
-from itertools import product
 
 def _correlation_stats(ts,freqs=("1min", "15min", "1h"),offdays=(2,),residuals=(False, True),method="spearman"):
     correlations = []
@@ -537,7 +570,7 @@ def process_run(run: Path, correlations: bool = True) -> dict:
     a_ref = float(params["a_ref"])
 
     offday_minutes = ts[OFFDAY_COL].astype(bool)
-    offday = offday_minutes.groupby(ts.index.date).max()
+    offday = offday_minutes.groupby(ts.index.date).max() #daily offday flag
     occ = ts[OCC_COL]
 
     out = {
@@ -673,7 +706,7 @@ def peaks_without_occupancy(load, occ, freq="1min", prominence=0.075, plat_min_a
     peak_idx, *_ = find_peak_plats(data, prominence=prominence, plat_min_abs=plat_min_abs)
 
     occ_r = occ.resample(freq).max()
-    occ_r = occ_r.rolling(2 * 2 + 1, center=True, min_periods=1).max() #margin 2 to the löeft and right
+    occ_r = occ_r.rolling(2 * 2 + 1, center=True, min_periods=1).max() #margin 2 to the left and right
     peak_ts = data.index[peak_idx]
     unoccupied = occ_r.reindex(peak_ts).to_numpy() == 0
 

@@ -25,7 +25,7 @@ class DataConfig:
     context_dropout: float = 0.0
     context_noise: float = 0.0
     buffer_size: int = 4096
-    strat_cols: list = field(default_factory=lambda: ["buildingType", "buildingAgeBin"]) #todo check wether this is still need after the reworked data
+    strat_cols: list = field(default_factory=lambda: ["buildingType", "buildingAgeBin"])
     split_dirs: dict = field(default_factory=dict)
     stats_dir: str = "../data/stats/scalerstats"
     cond_groups: dict = field(default_factory=dict)

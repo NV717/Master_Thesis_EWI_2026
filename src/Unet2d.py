@@ -35,8 +35,8 @@ def Upsample2d(dim, dim_out=None):
 
 class WeightStandardizedConv2d(nn.Conv2d):
     def forward(self,x):
-        eps = 1e-5 if x.dtype == torch.float32 else 1e-3
         weight = self.weight
+        eps = 1e-5 if self.weight.dtype == torch.float32 else 1e-3
         #todo simplify einops notation
         mean = reduce(weight, "o ... -> o 1 1 1", "mean")
         var = reduce(weight, "o ... -> o 1 1 1", partial(torch.var, unbiased=False))

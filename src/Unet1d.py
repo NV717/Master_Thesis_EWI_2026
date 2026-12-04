@@ -28,8 +28,8 @@ def Upsample1d(dim, dim_out=None):
 
 class WeightStandardizedConv1d(nn.Conv1d):
     def forward(self,x):
-        eps = 1e-5 if x.dtype == torch.float32 else 1e-3
         weight = self.weight
+        eps = 1e-5 if self.weight.dtype == torch.float32 else 1e-3
         mean = reduce(weight, "o ... -> o 1 1 ", "mean")
         var = reduce(weight, "o ... -> o 1 1 ", partial(torch.var, unbiased=False))
         normalized_weight = (weight - mean) * (var + eps).rsqrt()

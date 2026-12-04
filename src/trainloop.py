@@ -7,6 +7,7 @@ from src.Unet2d import Unet2D
 from src.DataSets import *
 from src.DataSplitting import *
 from src.DiT import DiT1d
+import torch
 
 MODELS = {"Unet1d": Unet1D, "Unet2d": Unet2D, "DiT": DiT1d}
 
@@ -38,7 +39,7 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
           start_epoch=0, global_step=0, val_raw=False,
           val_dataloader=None, train_eval_dataloader=None,
           val_every_steps=None, val_batches=None, ckpt_every_steps=None
-          , boundary_weight=None, cond=None):
+          , boundary_weight=None, cond=None, amp=False):
 
     schedule = schedule.to(device)
     epoch_losses = []
@@ -87,7 +88,8 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
             t = torch.randint(0, schedule.timesteps, (x.shape[0],), device=device).long()
 
             optimizer.zero_grad()
-            loss = p_losses(model, schedule, x, t, static_cat, static_cont, static_bool,
+            with torch.autocast(torch.device(device).type, dtype=torch.bfloat16, enabled=amp):
+                loss = p_losses(model, schedule, x, t, static_cat, static_cont, static_bool,
                             dyn=dyn, loss_type=loss_type, boundary_weight=boundary_weight, cond=cond, drop=True)
             loss.backward()
             optimizer.step()

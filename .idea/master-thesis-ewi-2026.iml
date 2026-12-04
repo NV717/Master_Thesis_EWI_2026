@@ -8,4 +8,7 @@
     <orderEntry type="jdk" jdkName="~\FH_Aachen\MasterThesis\Master_Thesis_EWI_2026\.venv" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
   </component>
+  <component name="PyDocumentationSettings">
+    <option name="format" value="GOOGLE" />
+  </component>
 </module>

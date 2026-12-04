@@ -43,7 +43,7 @@ def main():
               val_dataloader=val_dl, train_eval_dataloader=train_eval_dl,
               val_every_steps=c["val_every_steps"], val_batches=c["val_batches"],
               ckpt_every_steps=c["ckpt_every_steps"], val_raw=c["val_raw"],
-              boundary_weight=c["boundary_weight"], cond=cond)
+              boundary_weight=c["boundary_weight"], cond=cond, amp=c.get("amp", False))
     finally:
         run.finish()
 

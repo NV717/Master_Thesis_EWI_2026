@@ -13,7 +13,6 @@ from tqdm.auto import tqdm
 def original_units(x, scaler, norm):
     return (invert_scaler(x, scaler) *norm).cpu().numpy()
 
-
 @torch.inference_mode()
 def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, batch_size=32,
                      sampler="dpm", num_steps=50, seed=0, clip_range="auto",keep=None, device="cuda"):
@@ -30,10 +29,13 @@ def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, bat
     ts_step = pd.Timedelta(cfg.resolution).value
     frames = []
 
-    total = -(-len(index) // batch_size)
-    for i, batch in enumerate(tqdm(dl,total=total)):
+    for i, batch in enumerate(tqdm(dl)):
         dyn = batch["condition"].to(device)
-        static = {k: batch[k].to(device) for k in ("static_cat", "static_cont", "static_bool")}
+        static = {
+            "static_cat": batch["static_cat"].to(device),
+            "static_cont": batch["static_cont"].to(device),
+            "static_bool": batch["static_bool"].to(device),
+        }
         B = dyn.shape[0]
         gen = []
 
