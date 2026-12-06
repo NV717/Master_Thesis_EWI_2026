@@ -39,7 +39,8 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
           start_epoch=0, global_step=0, val_raw=False,
           val_dataloader=None, train_eval_dataloader=None,
           val_every_steps=None, val_batches=None, ckpt_every_steps=None
-          , boundary_weight=None, cond=None, amp=False):
+          , boundary_weight=None, cond=None, amp=False,
+          eval_fn=None, eval_every_epochs=1):
 
     schedule = schedule.to(device)
     epoch_losses = []
@@ -121,6 +122,12 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
         if run is not None:
             run.log({"epoch/loss": epoch_loss, "epoch": epoch + 1})
 
+        if eval_fn is not None and (epoch + 1) % eval_every_epochs == 0:
+            logs = eval_fn(ema.ema_model)
+            print(logs)
+            if run is not None:
+                run.log({**logs, "epoch": epoch + 1, "global_step": global_step})
+
         if run_dir is not None:
             checkpoint(run_dir / "last.pt", epoch + 1, global_step)
             if (epoch + 1) % save_every == 0:
@@ -153,7 +160,7 @@ def make_model_cfg(pipe, model_type="1d", use_day_index=False, **model_params):
         ** pipe.model_kwargs(),
         )
 
-    if model_type == "2d":
+    if model_type == "Unet2d":
         model_cfg["n_days"] = pipe.cfg.window_days
     return model_cfg
 

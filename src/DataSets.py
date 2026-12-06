@@ -196,25 +196,37 @@ class SampleWindowDataset(h5Dataset):
                 sample["row"] = row
                 yield sample
 
+REPLICATE_KEYS = ["building_id", "year", "weather_seed", "app_ownership_seed"]
 
-
-def draw_sampling_windows(split_df,strat_cols, n_runs, n_windows, window_steps, seed=42, window_days=1):
+def draw_sampling_windows(split_df, strat_cols,n_windows=12 ,n_runs=1, seed=42, replicate=False, num_replicates=1,window_days=1, window_steps=1440):
     rng = np.random.default_rng(seed)
+    if replicate:
+        split_df_sorted = split_df.sort_values("run_id")
+        duplicate_run_numbers_per_group = split_df_sorted.groupby(REPLICATE_KEYS).cumcount()
+        # only choose num_replicates max 2
+        original_windows = split_df_sorted[duplicate_run_numbers_per_group==0]
+        assert num_replicates <=2, "data only contains 3 repetitions=>2 replicates"
+        twins = split_df_sorted[duplicate_run_numbers_per_group!=0].set_index(REPLICATE_KEYS)["run_id"]
+        rep_counts = twins.groupby(level=REPLICATE_KEYS).size()
+        valid_keys = rep_counts[rep_counts >= num_replicates].index
+        split_df = original_windows[pd.MultiIndex.from_frame(original_windows[REPLICATE_KEYS]).isin(valid_keys)]
+
     # select run
     grps = split_df.groupby(strat_cols)
     n = math.ceil((n_runs/len(grps)))
-    assert n > 0, f"n_runs must be chosen higher"
     picked_rows = []
     for key, grp in grps:
-        row = grp.sample(n=n,random_state=int(rng.integers(1<<31)))
+        row = grp.sample(n=min(n, len(grp)), random_state=int(rng.integers(1 << 31)))
         picked_rows.append(row)
 
     rows = pd.concat(picked_rows)
 
-    #select days
     n_valid = 365 - window_days +1
     month_of_day = pd.DataFrame(pd.date_range("2026-01-01", periods=n_valid).month, columns=["month"])
+    end_month = pd.date_range("2026-01-01", periods=365).month[window_days - 1:]
+    month_of_day = month_of_day[month_of_day["month"].to_numpy() == end_month.to_numpy()]
     output = []
+    window_id = 0
     for _,r in rows.iterrows():
         day_windows = month_of_day.groupby(month_of_day["month"]).apply(lambda s: s.sample(1, random_state=int(rng.integers(1 << 31))))
         # get actual indices since daywindows are tuples cause the multiindex of groupby
@@ -225,20 +237,33 @@ def draw_sampling_windows(split_df,strat_cols, n_runs, n_windows, window_steps, 
             rest = np.setdiff1d(np.arange(n_valid), day_idx)
             day_idx_new = rng.choice(rest, additional, replace=False)
             day_idx = np.concatenate([day_idx, day_idx_new])
-        for d in np.sort(day_idx):
-            output.append((
-                r["run_id"],
-                int(d) * window_steps,
-                int(d),
-                r["building_id"],
-                r["buildingType"],
-                r["buildingAgeBin"],
-                r["year"]
 
-            ))
+        run_ids = [r["run_id"]]
+        if replicate:
+            key = tuple(r[k] for k in REPLICATE_KEYS)
+            replicate_ids = twins.loc[[key]].head(num_replicates).tolist()
+            run_ids.extend(replicate_ids)
+
+        for d in np.sort(day_idx):
+            for rep, run_id in enumerate(run_ids):
+                output.append((
+                    run_id,
+                    int(d) * window_steps,
+                    int(d),
+                    r["building_id"],
+                    r["buildingType"],
+                    r["buildingAgeBin"],
+                    r["year"],
+                    window_id,
+                    rep,
+                ))
+            window_id += 1
 
     return pd.DataFrame(output,columns=["run_id", "start_hour", "day", "building_id",
-                                       "buildingType", "buildingAgeBin", "year"])
+                                       "buildingType", "buildingAgeBin", "year","window_id", "rep"])
+
+
+
 
 class PreprocessStaticCols:
     def __init__(self, static_cat_cols, static_cont_cols, static_bool_cols):

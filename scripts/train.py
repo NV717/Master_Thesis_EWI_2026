@@ -11,10 +11,11 @@ from src.DataPipeline import DataPipeline
 from src.DataSplitting import load_split_manifests
 from src.Diffusion import DiffusionSchedule
 from src.trainloop import build_model, build_optimizer, build_ema, train
-
+from src.Evaluation import make_wd_evaluator
 
 def main():
     wandb.login()
+    torch.set_float32_matmul_precision("high")
     run_dir = ROOT / "outputs" / "runs" / sys.argv[1]
     c = json.loads((run_dir / "config.json").read_text())
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -23,8 +24,8 @@ def main():
     cond = CondDropout.from_config(pipe.cfg)
     bs, nw = c["batch_size"], c["num_workers"]
     train_dl = pipe.dataloader(pipe.dataset("train", train=True), bs, train=True, num_workers=nw)
-    train_eval_dl = pipe.dataloader(pipe.windowdataset("train", pipe.Window_drawer("train", 1, 1, seed=0)), bs, num_workers=nw)
-    val_dl = pipe.dataloader(pipe.windowdataset("val", pipe.Window_drawer("val", 1, 1, seed=0)), bs, num_workers=nw)
+    train_eval_dl = pipe.dataloader(pipe.windowdataset("train", pipe.Window_drawer("train", 1, 1, seed=0)), bs, num_workers=0)
+    val_dl = pipe.dataloader(pipe.windowdataset("val", pipe.Window_drawer("val", 1, 1, seed=0)), bs, num_workers=0)
 
     # model
     schedule = DiffusionSchedule.make(c["schedule"], timesteps=c["timesteps"]).to(device)
@@ -32,6 +33,10 @@ def main():
     optimizer = build_optimizer(model, c["optimizer"])
     ema = build_ema(model, c["ema"])
     x0_min, x0_max = pipe.x0_minmax()
+
+    eval_idx = pipe.Window_drawer("train", n_runs=39, n_windows=12, seed=0, replicate=True)
+    print(len(eval_idx), eval_idx.window_id.nunique(), "windows")
+    eval_fn = make_wd_evaluator(pipe, schedule, cond, "train", eval_idx, device=device) #todo change split back to val
 
     wb = c["wandb"]
     run = wandb.init(project=wb["project"], group=wb["group"],
@@ -43,7 +48,8 @@ def main():
               val_dataloader=val_dl, train_eval_dataloader=train_eval_dl,
               val_every_steps=c["val_every_steps"], val_batches=c["val_batches"],
               ckpt_every_steps=c["ckpt_every_steps"], val_raw=c["val_raw"],
-              boundary_weight=c["boundary_weight"], cond=cond, amp=c.get("amp", False))
+              boundary_weight=c["boundary_weight"], cond=cond, amp=c.get("amp", False),
+              eval_fn=eval_fn, eval_every_epochs=c.get("eval_every_epochs", 1))
     finally:
         run.finish()
 

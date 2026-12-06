@@ -15,7 +15,8 @@ def original_units(x, scaler, norm):
 
 @torch.inference_mode()
 def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, batch_size=32,
-                     sampler="dpm", num_steps=50, seed=0, clip_range="auto",keep=None, device="cuda"):
+                     sampler="dpm", num_steps=50, seed=0, clip_range="auto",
+                     keep=None, device="cuda",edit=None):
     cfg = pipe.cfg
     #todo boolean flag for validation sample
     length = cfg.window_length
@@ -31,6 +32,9 @@ def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, bat
 
     for i, batch in enumerate(tqdm(dl)):
         dyn = batch["condition"].to(device)
+        if edit is not None:
+            dyn = edit(dyn, batch)
+            batch["condition"] = dyn.cpu()   # so the output df shows the intervened values
         static = {
             "static_cat": batch["static_cat"].to(device),
             "static_cont": batch["static_cont"].to(device),
@@ -55,6 +59,7 @@ def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, bat
         step = np.tile(np.arange(length), B)
         base = {
                     "run_id": np.repeat(meta["run_id"].to_numpy(), length),
+            **{c: np.repeat(meta[c].to_numpy(), length) for c in ("window_id", "rep") if c in meta.columns},
                     "window_start": start,
                     "step": step.astype(np.int32),
                     "ts": pd.to_datetime(np.repeat(meta["year"].astype(str).to_numpy(), length) + "-01-01")

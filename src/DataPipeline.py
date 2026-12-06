@@ -167,9 +167,12 @@ class DataPipeline:
         )
 
 
-    def Window_drawer(self, split, n_runs, n_windows, seed=0):
-        return draw_sampling_windows(self.split_dfs[split], self.cfg.strat_cols, n_runs, n_windows,
-                                     self.cfg.steps_per_day, seed=seed, window_days=self.cfg.window_days)
+    def Window_drawer(self, split, n_runs, n_windows, seed=0, replicate=False, num_replicates=1):
+        return draw_sampling_windows(split_df=self.split_dfs[split],
+                                     strat_cols=self.cfg.strat_cols,
+                                     n_runs=n_runs,n_windows= n_windows,
+                                     window_steps=self.cfg.steps_per_day, seed=seed,
+                                     window_days=self.cfg.window_days, replicate=replicate, num_replicates=num_replicates)
 
     def windowdataset(self, split, index):
         prep = self.prepare_data(split)
