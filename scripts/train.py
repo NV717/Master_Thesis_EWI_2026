@@ -10,7 +10,7 @@ from src.ConditioningDropout import CondDropout
 from src.DataPipeline import DataPipeline
 from src.DataSplitting import load_split_manifests
 from src.Diffusion import DiffusionSchedule
-from src.trainloop import build_model, build_optimizer, build_ema, train
+from src.trainloop import build_model, build_optimizer, build_ema, train, build_scheduler
 from src.Evaluation import make_wd_evaluator
 
 def main():
@@ -31,6 +31,13 @@ def main():
     schedule = DiffusionSchedule.make(c["schedule"], timesteps=c["timesteps"]).to(device)
     model = build_model(c["model"], device)
     optimizer = build_optimizer(model, c["optimizer"])
+    #todo i dont like this
+    ds = train_dl.dataset
+    n_steps = ds._read_series(ds.files[0])[0].shape[1]  # time steps in one run (after resampling)
+    windows_per_file = (n_steps - ds.window_length) // ds.stride + 1
+    steps_per_epoch = windows_per_file * len(ds.files) // bs
+    scheduler = build_scheduler(optimizer, c.get("scheduler"), c["epochs"] * steps_per_epoch)
+
     ema = build_ema(model, c["ema"])
     x0_min, x0_max = pipe.x0_minmax()
 
@@ -48,7 +55,7 @@ def main():
               val_dataloader=val_dl, train_eval_dataloader=train_eval_dl,
               val_every_steps=c["val_every_steps"], val_batches=c["val_batches"],
               ckpt_every_steps=c["ckpt_every_steps"], val_raw=c["val_raw"],
-              boundary_weight=c["boundary_weight"], cond=cond, amp=c.get("amp", False),
+              boundary_weight=c["boundary_weight"], cond=cond, amp=c.get("amp", False),scheduler=scheduler,
               eval_fn=eval_fn, eval_every_epochs=c.get("eval_every_epochs", 1))
     finally:
         run.finish()

@@ -1,9 +1,10 @@
 from datetime import datetime
 from src.Diffusion import p_losses
 from ema_pytorch import EMA
-from torch.optim import Adam
+from torch.optim import Adam, AdamW
 from src.Unet1d import Unet1D
 from src.Unet2d import Unet2D
+from diffusers.optimization import get_scheduler
 from src.DataSets import *
 from src.DataSplitting import *
 from src.DiT import DiT1d
@@ -27,10 +28,9 @@ def build_model(cfg, device):
     return cls(**cfg).to(device)
 
 def build_optimizer(model, cfg):
-    return Adam(model.parameters(), **cfg)
+    return AdamW(model.parameters(), **{"weight_decay": 0.0, **cfg})
 
 def build_ema(model, cfg):
-
     return EMA(model, **cfg)
 
 def train(model, schedule, dataloader, optimizer, ema, device, *,
@@ -39,14 +39,15 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
           start_epoch=0, global_step=0, val_raw=False,
           val_dataloader=None, train_eval_dataloader=None,
           val_every_steps=None, val_batches=None, ckpt_every_steps=None
-          , boundary_weight=None, cond=None, amp=False,
+          , boundary_weight=None, cond=None, amp=False,  scheduler=None,
           eval_fn=None, eval_every_epochs=1):
 
     schedule = schedule.to(device)
     epoch_losses = []
+    best_val = float("inf")
 
     def run_validation(epoch, global_step):
-
+        nonlocal best_val
         val_loss, val_per_t = validate(ema.ema_model, schedule, val_dataloader, device,
                                        loss_type=loss_type, n_batches=val_batches,cond=cond)
         print(f"step {global_step}: val_loss_ema={val_loss:.4f}")
@@ -62,6 +63,11 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
                          **{f"train_eval/loss_ema_t{t}": v for t, v in train_eval_per_t.items()},
                          "epoch": epoch + 1, "global_step": global_step})
 
+            if run_dir is not None and val_loss < best_val:
+                best_val = val_loss
+                checkpoint(run_dir / "best.pt", epoch, global_step)
+                print(f"step {global_step}: new best.pt (val_loss_ema={val_loss:.4f})")
+
         if val_raw:
             raw_loss, _ = validate(model, schedule, val_dataloader, device,
                                    loss_type=loss_type, n_batches=val_batches,cond=cond)
@@ -73,7 +79,7 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
 
     def checkpoint(path, epochs_done, global_step):
         save_checkpoint(path, model=model, ema=ema, optimizer=optimizer, epoch=epochs_done,
-                        global_step=global_step, config=config, extras=extras)
+                        global_step=global_step, config=config, extras=extras,scheduler=scheduler)
 
     for epoch in range(start_epoch, epochs):
         model.train()
@@ -93,7 +99,10 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
                 loss = p_losses(model, schedule, x, t, static_cat, static_cont, static_bool,
                             dyn=dyn, loss_type=loss_type, boundary_weight=boundary_weight, cond=cond, drop=True)
             loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             ema.update()
 
             l = loss.item()
@@ -105,6 +114,7 @@ def train(model, schedule, dataloader, optimizer, ema, device, *,
             if run is not None:
                 run.log({
                     "train/loss": l,
+                    "train/grad_norm": grad_norm.item(),
                     "train/learning_rate": optimizer.param_groups[0]["lr"],
                     "epoch": epoch + 1,
                     "global_step": global_step,
@@ -164,13 +174,15 @@ def make_model_cfg(pipe, model_type="1d", use_day_index=False, **model_params):
         model_cfg["n_days"] = pipe.cfg.window_days
     return model_cfg
 
-def save_checkpoint(path, *, model, ema, optimizer, epoch, global_step, config, extras=None):
+def save_checkpoint(path, *, model, ema, optimizer,
+                    epoch, global_step, config, extras=None,scheduler=None):
     path = Path(path)
     tmp = path.with_suffix(".tmp")
     torch.save({
         "model": model.state_dict(),
         "ema": ema.state_dict(),
         "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict() if scheduler is not None else None,
         "epoch": epoch,
         "global_step": global_step,
         "config": config,
@@ -178,7 +190,7 @@ def save_checkpoint(path, *, model, ema, optimizer, epoch, global_step, config, 
     }, tmp)
     os.replace(tmp, path)
 
-def load_checkpoint(path, model=None, ema=None, optimizer=None, map_location="cpu"):
+def load_checkpoint(path, model=None, ema=None, optimizer=None, scheduler=None, map_location="cpu"):
     ckpt = torch.load(path, map_location=map_location, weights_only=False)
     if model is not None:
         model.load_state_dict(ckpt["model"])
@@ -186,6 +198,8 @@ def load_checkpoint(path, model=None, ema=None, optimizer=None, map_location="cp
         ema.load_state_dict(ckpt["ema"])
     if optimizer is not None:
         optimizer.load_state_dict(ckpt["optimizer"])
+    if scheduler is not None and ckpt.get("scheduler") is not None:
+        scheduler.load_state_dict(ckpt["scheduler"])
     return ckpt
 
 
@@ -215,3 +229,12 @@ def validate(model, schedule, dataloader, device, *, loss_type="l2",
     return sum(per_t.values()) / len(per_t), per_t
 
 
+def build_scheduler(optimizer, cfg, total_steps):
+    if not cfg or cfg.get("type", "none") == "none":
+        return None
+    return get_scheduler(
+        cfg["type"],
+        optimizer,
+        num_warmup_steps=int(cfg.get("warmup_steps", 0)),
+        num_training_steps = total_steps,
+        )
