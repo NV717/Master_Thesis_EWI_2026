@@ -11,7 +11,7 @@ from src.DataPipeline import DataPipeline
 from src.DataSplitting import load_split_manifests
 from src.Diffusion import DiffusionSchedule
 from src.trainloop import build_model, build_optimizer, build_ema, train, build_scheduler
-from src.Evaluation import make_wd_evaluator
+from src.Evaluation import make_evaluator
 
 def main():
     wandb.login()
@@ -41,9 +41,9 @@ def main():
     ema = build_ema(model, c["ema"])
     x0_min, x0_max = pipe.x0_minmax()
 
-    eval_idx = pipe.Window_drawer("train", n_runs=39, n_windows=12, seed=0, replicate=True)
+    eval_idx = pipe.Window_drawer("val", n_runs=39, n_windows=12, seed=0, replicate=True)
     print(len(eval_idx), eval_idx.window_id.nunique(), "windows")
-    eval_fn = make_wd_evaluator(pipe, schedule, cond, "train", eval_idx, device=device) #todo change split back to val
+    eval_fn = make_evaluator(pipe, schedule, cond, "val", eval_idx, device=device) #todo change split back to val
 
     wb = c["wandb"]
     run = wandb.init(project=wb["project"], group=wb["group"],
@@ -55,7 +55,9 @@ def main():
               val_dataloader=val_dl, train_eval_dataloader=train_eval_dl,
               val_every_steps=c["val_every_steps"], val_batches=c["val_batches"],
               ckpt_every_steps=c["ckpt_every_steps"], val_raw=c["val_raw"],
-              boundary_weight=c["boundary_weight"], cond=cond, amp=c.get("amp", False),scheduler=scheduler,
+              boundary_weight=c["boundary_weight"] if pipe.cfg.context_steps else None,
+
+              cond=cond, amp=c.get("amp", False),scheduler=scheduler,
               eval_fn=eval_fn, eval_every_epochs=c.get("eval_every_epochs", 1))
     finally:
         run.finish()

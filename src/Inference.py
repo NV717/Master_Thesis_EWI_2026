@@ -69,12 +69,13 @@ def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, bat
                 }
 
         K = cfg.context_steps
-        ctx = batch["condition"][:, s0:s0 + n_trgt_cols, :K]
-        ctx = original_units(ctx, pipe.target_scaler, batch["target_norm"])
-        if cfg.context_reverse:
-            ctx = ctx[..., ::-1]
         full = np.full((B, n_trgt_cols, length), np.nan, dtype=np.float32)
-        full[:, :, :K] = ctx
+        if K:
+            ctx = batch["condition"][:, s0:s0 + n_trgt_cols, :K]
+            ctx = original_units(ctx, pipe.target_scaler, batch["target_norm"])
+            if cfg.context_reverse:
+                ctx = ctx[..., ::-1]
+                full[:, :, :K] = ctx
         full[~has_ctx] = np.nan
 
         base.update({f"ctx_{c}": full[:, k].reshape(-1) for k, c in enumerate(cfg.target_cols)})

@@ -166,7 +166,7 @@ def p_losses(denoise_model, schedule,x_start, t, static_cat, static_cont,
 
     ctx_mask = None
 
-    if boundary_weight is not None and dyn is not None:
+    if boundary_weight is not None and dyn is not None and dyn.shape[1] > 0:
         mask_idx = cond.ctx_mask_idx if cond is not None and cond.ctx_mask_idx is not None else dyn.shape[1] - 1
         ctx_mask = dyn[:, mask_idx:mask_idx+1,:]
 
@@ -271,6 +271,7 @@ def sample_dpm(model, shape, schedule, static_cat, static_cont, static_bool, dyn
         prediction_type="epsilon",
         algorithm_type=algorithm,
         solver_order=2,
+        lambda_min_clipped=-5.1,
         timestep_spacing="trailing",
         lower_order_final=True)
     solver.set_timesteps(num_steps, device=device)
