@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from src.DataSplitting import remove_daylightsaving
+from src.DataPreparation import OFFDAY_COL
 from src.Diffusion import sample1d, sample_year
 from src.DataSets import apply_scaler, invert_scaler, scale_dynamic, split_windows
 from tqdm.auto import tqdm
@@ -93,10 +95,17 @@ def year_conditions(ds, run_id, path, window_length):
     days, run_length = split_windows(cond, window_length)
     return target, condition_raw, days, run_length
 
+def read_extra(path, cols, cfg):
+    ts = remove_daylightsaving(pd.read_hdf(path, key="timeseries", columns=list(cols)))
+    if cfg.resolution is not None:
+        agg = {c: cfg.ts_agg.get(c, "max" if c == OFFDAY_COL else "mean") for c in cols}
+        ts = ts.resample(cfg.resolution).agg(agg)
+    return ts
+
 # todo batch several runs together
 @torch.inference_mode()
-def generate_years(pipe, model, schedule, cond, split, run_ids,n_samples=8, sampler="dpm",
-                   num_steps=100, seed=0, clip_range="auto", keep=None, device="cuda", outdir=None):
+def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sampler="dpm",
+                   num_steps=100, seed=0, clip_range="auto", keep=None, device="cuda", outdir=None,extra_cols=()):
     cfg = pipe.cfg
     window_length = cfg.window_length
     n_target_cols = len(cfg.target_cols)
@@ -108,8 +117,10 @@ def generate_years(pipe, model, schedule, cond, split, run_ids,n_samples=8, samp
     path_by_run = dict(zip(prep["run_ids"], prep["files"]))
     year_by_run = pipe.split_dfs[split].set_index("run_id")["year"]
     frames = []
+    meta = index.drop_duplicates("run_id").set_index("run_id")
+    extra_cols = [c for c in extra_cols if c not in cfg.dynamic_cond_cols]
 
-    for run_id in tqdm(run_ids):
+    for run_id in tqdm(meta.index):
         out = Path(outdir) / f"run_id={run_id}" / "part.parquet" if outdir else None
         if out is not None and out.exists():
             continue
@@ -144,6 +155,16 @@ def generate_years(pipe, model, schedule, cond, split, run_ids,n_samples=8, samp
 
         ts = pd.date_range(f"{year_by_run[run_id]}-01-01", periods=run_length, freq=cfg.resolution)
         df = output_df(run_id, ts, window_length, condition_raw, [(-1, target), *enumerate(gen)], cfg)
+
+        for c in ("pair_id", "rep"):
+            if c in meta.columns:
+                df[c] = np.int16(meta.at[run_id, c])
+
+        if extra_cols:
+            ex = read_extra(path_by_run[run_id], extra_cols, cfg)
+            assert len(ex) == run_length, f"{run_id}: extra series length {len(ex)} != {run_length}"
+            df[extra_cols] = np.tile(ex.to_numpy(np.float32),
+                                     (n_samples + 1, 1))  # same real series for every sample_id
 
         if out is None:
             frames.append(df)

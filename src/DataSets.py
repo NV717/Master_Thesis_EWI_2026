@@ -263,7 +263,30 @@ def draw_sampling_windows(split_df, strat_cols,n_windows=12 ,n_runs=1, seed=42, 
                                        "buildingType", "buildingAgeBin", "year","window_id", "rep"])
 
 
+def draw_sampling_runs(split_df, strat_cols, n_runs=1, seed=42, replicate=False, num_replicates=1):
+    rng = np.random.default_rng(seed)
+    df = split_df.sort_values("run_id")
+    if replicate:
+        assert num_replicates <= 2, "data only contains 3 repetitions=>2 replicates"
+        n_prev = df.groupby(REPLICATE_KEYS).cumcount()
+        originals = df[n_prev == 0]
+        twins = df[n_prev != 0].set_index(REPLICATE_KEYS)["run_id"]
+        counts = twins.groupby(level=REPLICATE_KEYS).size()
+        valid = counts[counts >= num_replicates].index
+        df = originals[pd.MultiIndex.from_frame(originals[REPLICATE_KEYS]).isin(valid)]
 
+    grps = df.groupby(strat_cols)
+    n = math.ceil(n_runs / len(grps))
+    rows = pd.concat([g.sample(n=min(n, len(g)), random_state=int(rng.integers(1 << 31))) for _, g in grps])
+
+    out = []
+    for pair_id, (_, r) in enumerate(rows.iterrows()):
+        ids = [r["run_id"]]
+        if replicate:
+            ids += twins.loc[[tuple(r[k] for k in REPLICATE_KEYS)]].head(num_replicates).tolist()
+        for rep, rid in enumerate(ids):
+            out.append((rid, pair_id, rep, r["building_id"], r["buildingType"], r["buildingAgeBin"], r["year"]))
+    return pd.DataFrame(out, columns=["run_id", "pair_id", "rep", "building_id", "buildingType", "buildingAgeBin", "year"])
 
 class PreprocessStaticCols:
     def __init__(self, static_cat_cols, static_cont_cols, static_bool_cols):

@@ -8,7 +8,7 @@ import pandas as pd
 import numpy as np
 from src.DataConfig import DataConfig
 from src.Inference import  scale_dynamic, split_windows
-from src.DataSets import PreprocessStaticCols, existing_filter, select_scalers, apply_scaler, scaled_minmax, build_norm_factors, h5Dataset, SampleWindowDataset, normalizestatic, draw_sampling_windows,build_condition, resolve_static, season_channels, static_tensors
+from src.DataSets import PreprocessStaticCols, existing_filter, select_scalers, apply_scaler, scaled_minmax, build_norm_factors, h5Dataset, SampleWindowDataset, normalizestatic, draw_sampling_windows,build_condition, resolve_static, season_channels, static_tensors, draw_sampling_runs
 from src.DataSplitting import load_split_manifests, validate_split_manifests, load_precalc_stats, calc_scaler_stats, save_stats, make_unique_stat_file_name
 from torch.utils.data import DataLoader
 
@@ -173,6 +173,13 @@ class DataPipeline:
                                      n_runs=n_runs,n_windows= n_windows,
                                      window_steps=self.cfg.steps_per_day, seed=seed,
                                      window_days=self.cfg.window_days, replicate=replicate, num_replicates=num_replicates)
+
+    def Year_drawer(self, split, n_runs, seed=0, replicate=False, num_replicates=1):
+        return draw_sampling_runs(split_df=self.split_dfs[split],
+                                  strat_cols=self.cfg.strat_cols,
+                                  n_runs=n_runs, seed=seed,
+                                  replicate=replicate,
+                                  num_replicates=num_replicates)
 
     def windowdataset(self, split, index):
         prep = self.prepare_data(split)

@@ -4,8 +4,16 @@ from joblib import Parallel, delayed
 from src.DataPreparation import _yearly_stats, _daily_stats, _hourly_profile, LOAD_DOMAINS, OCC_COL, OFFDAY_COL
 from src.DataSets import build_norm_factors
 import torch
-from scipy.stats import wasserstein_distance
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from scipy.stats import wasserstein_distance, skew, kurtosis
 from src.Inference import generate_windows
+import matplotlib.pyplot as plt
+from statsmodels.tsa.stattools import acf
+from itertools import combinations
+from sklearn.neighbors import NearestNeighbors
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import train_test_split
 
 def extract_windows(sample_id, sampled_windows, pipe, rep=None):
     target_cols = list(pipe.cfg.target_cols)
@@ -17,6 +25,34 @@ def extract_windows(sample_id, sampled_windows, pipe, rep=None):
     samples = samples[target_cols].to_numpy().reshape(-1, window_length, len(target_cols))
 
     return samples
+
+def postprocess_loads(df,rules={"Hot Water Load": (0.2, 1),  "Heating Load":   (0.2, 240)}, floor=0.01, cols=["run_id", "rep", "window_id", "sample_id"]):
+    # smallest non 0 dhw = 0.21
+    df = df.copy()
+    cols = [col for col in cols if col in df.columns]
+    generated = df["sample_id"] >=0
+    data_t_minus_1 = df[cols].shift()
+    comparison =df[cols].ne(data_t_minus_1).any(axis=1)
+    for energy_type, (load_limit, time_length) in rules.items():
+        below_load_limit = df[energy_type] < load_limit
+        run_id = (comparison | below_load_limit.ne(below_load_limit.shift())).cumsum()
+        run_len = below_load_limit.groupby(run_id).transform("size")
+        df.loc[generated & ((below_load_limit &( run_len>= time_length)) | (df[energy_type] < floor)), energy_type] = 0.0
+    return df
+
+#metrics
+
+def zero_amounts_analysis(data, columns, bins=(0, 1e-6, 1e-2, 5e-2, 0.2, 0.5, 1, 5, np.inf), tol=1e-6):
+    labels = ["zero"] + [f"{lo:g} to {hi:g}" for lo, hi in zip(bins[:-1], bins[1:])]
+    rows = {}
+    for column, col_type in enumerate(columns):
+        vals = data[:,:,column].ravel()
+        bin_index = np.digitize(vals, bins=bins[:-1], right=True) # minus start and endpoint cause bins are treated as dividers
+        counts = np.bincount(bin_index, minlength=len(bins))
+        shares = counts/ vals.size
+        rows[col_type] = dict(zip(labels, shares))
+    return pd.DataFrame(rows).T
+
 
 def wasserstein_distance_per_window(df1,df2):
     results = []
@@ -38,38 +74,420 @@ def wasserstein_distance_per_step(df1, df2):
         results.append(wd_distances)
     return np.array(results)
 
+def wd_per_window(a,b):
+    return np.abs(np.sort(a, axis=1) - np.sort(b, axis=1)).mean(axis=1)
 
-def make_wd_evaluator(pipe, schedule, cond, split, index, seed=0, batch_size=32, num_steps=50, device="cuda"):
-    idx0 = index[index.rep == 0].reset_index(drop=True)   # reset_index is required
-    idx1 = index[index.rep == 1].reset_index(drop=True)
-    versions = {"window": wasserstein_distance_per_window, "step": wasserstein_distance_per_step}
-    kwargs = dict(batch_size=batch_size, num_steps=num_steps, seed=seed, device=device)
-
-    # real data of rep 0: n_samples=0 means the model is never called
-    df0 = generate_windows(pipe, None, schedule, cond, split, idx0, n_samples=0, **kwargs)
-    real0 = extract_windows(-1, df0, pipe)
-    baseline = None
-
-    def evaluate(model):
-        nonlocal baseline
-        model.eval()
-        with torch.random.fork_rng():      # keeps the training random state untouched
-            df1 = generate_windows(pipe, model, schedule, cond, split, idx1, n_samples=1, **kwargs)
-        real1 = extract_windows(-1, df1, pipe)
-        gen1 = extract_windows(0, df1, pipe)
-
-        if baseline is None:
-            baseline = {name: fn(real0, real1).mean(axis=0) for name, fn in versions.items()}
-
-        logs = {}
-        for name, fn in versions.items():
-            wd = fn(real0, gen1).mean(axis=0)
-            for k, col in enumerate(pipe.cfg.target_cols):
-                logs[f"wd_{name}/{col}"] = float(wd[k])
-                logs[f"wd_{name}_ratio/{col}"] = float(wd[k] / baseline[name][k])
-        return logs
-    #todo also log real vs real
-    return evaluate
+def wd_per_step(a,b):
+    return np.abs(np.sort(a, axis=0) - np.sort(b, axis=0)).mean(axis=0)
 
 
+def calculate_acd_global(real, generated, max_lag=1439, eps=1e-6):
+    n_channels = real.shape[2]
+    acd = np.zeros(n_channels)
+
+    for d in range(n_channels):
+
+        #acf fails when window is constant
+        real_valid = np.std(real[:, :, d], axis=1) > eps
+        gen_valid = np.std(generated[:, :, d], axis=1) > eps
+
+        valid = real_valid & gen_valid
+
+        if not np.any(valid):
+            acd[d] = np.nan
+            continue
+
+        real_acf = np.mean([acf(window, nlags=max_lag, fft=True)[1:] for window in real[valid, :, d]], axis=0)
+
+        gen_acf = np.mean([acf(window, nlags=max_lag, fft=True)[1:]for window in generated[valid, :, d]], axis=0)
+
+
+        #acd[d] = np.mean(np.abs(real_acf - gen_acf))
+        # difference like in tsgbench
+        acd[d] = np.linalg.norm(real_acf - gen_acf, ord=2)
+
+    return acd
+
+
+def calculate_acd_per_window(real, generated, max_lag=1439, eps=1e-6):
+
+    if real.shape != generated.shape:
+        raise ValueError("Real and generated shapes must match.")
+
+    max_lag = min(max_lag, real.shape[1] - 1)
+
+    n_channels = real.shape[2]
+    acd = np.zeros(n_channels)
+
+    for d in range(n_channels):
+
+        # Identify valid window pairs
+        real_valid = np.std(real[:, :, d], axis=1) > eps
+        gen_valid = np.std(generated[:, :, d], axis=1) > eps
+
+        valid = real_valid & gen_valid
+
+        print(f"Channel {d}: Skipped {(~valid).sum()} window pairs")
+
+        if not np.any(valid):
+            acd[d] = np.nan
+            continue
+
+        # Calculate individual ACFs
+        real_acfs = np.array([
+            acf(window, nlags=max_lag, fft=True)[1:]
+            for window in real[valid, :, d]
+        ])
+
+        gen_acfs = np.array([
+            acf(window, nlags=max_lag, fft=True)[1:]
+            for window in generated[valid, :, d]
+        ])
+
+        # Calculate MAE for each window pair
+        window_acd = np.mean(
+            np.abs(real_acfs - gen_acfs), axis=1
+        )
+
+        # Average across window pairs
+        acd[d] = np.mean(window_acd)
+
+    return acd
+
+def calculate_correlation_difference(real, generated, eps=1e-6):
+    if real.shape != generated.shape:
+        raise ValueError("Real and generated shapes must match.")
+    n_channels = real.shape[2]
+
+    channel_pairs = list(combinations(range(n_channels), 2))
+    cd = np.zeros(len(channel_pairs))
+    for p, (i, j) in enumerate(channel_pairs):
+
+        # Identify valid window pairs
+        real_valid = (
+            (np.std(real[:, :, i], axis=1) > eps) &
+            (np.std(real[:, :, j], axis=1) > eps)
+        )
+
+        gen_valid = (
+            (np.std(generated[:, :, i], axis=1) > eps) &
+            (np.std(generated[:, :, j], axis=1) > eps)
+        )
+
+        valid = real_valid & gen_valid
+
+        print(f"Channels {i}-{j}: Skipped {(~valid).sum()} window pairs")
+
+        if not np.any(valid):
+            cd[p] = np.nan
+            continue
+
+        # Calculate individual Pearson correlations #todo check pearson vs spearman
+        real_corrs = np.array([
+            np.corrcoef(window[:, i], window[:, j])[0, 1]
+            for window in real[valid]
+        ])
+
+        gen_corrs = np.array([
+            np.corrcoef(window[:, i], window[:, j])[0, 1]
+            for window in generated[valid]
+        ])
+
+        # Window-wise mean absolute difference
+        cd[p] = np.mean(np.abs(real_corrs - gen_corrs))
+
+    return cd
+
+def calculate_dcr_nndr(train, generated):
+
+    n_channels = train.shape[2]
+    n_generated = generated.shape[0]
+
+    dcr = np.zeros((n_generated, n_channels))
+    nndr = np.zeros((n_generated, n_channels))
+
+    for d in range(n_channels):
+
+        nn = NearestNeighbors(
+            n_neighbors=2,
+            metric="euclidean",
+            algorithm="brute",
+            n_jobs=-1
+        )
+
+        nn.fit(train[:, :, d])
+
+        distances, indices = nn.kneighbors(
+            generated[:, :, d]
+        )
+
+        dcr[:, d] = distances[:, 0]
+
+        nndr[:, d] = np.divide(
+            distances[:, 0],
+            distances[:, 1],
+            out=np.full(n_generated, np.nan),
+            where=distances[:, 1] > 0
+        )
+
+    return dcr, nndr
+
+
+
+
+
+def calculate_mean_correlation(data, eps=1e-6):
+
+    n_channels = data.shape[2]
+    channel_pairs = list(combinations(range(n_channels), 2))
+
+    mean_corr = np.zeros(len(channel_pairs))
+
+    for p, (i, j) in enumerate(channel_pairs):
+
+        # Exclude windows where either channel is constant
+        valid = (
+            (np.std(data[:, :, i], axis=1) > eps) &
+            (np.std(data[:, :, j], axis=1) > eps)
+        )
+
+        if not np.any(valid):
+            mean_corr[p] = np.nan
+            continue
+
+        # Calculate Pearson correlation for each valid window
+        corrs = np.array([
+            np.corrcoef(window[:, i], window[:, j])[0, 1]
+            for window in data[valid]
+        ])
+
+        # Average across windows
+        mean_corr[p] = np.mean(corrs)
+
+    return mean_corr
+
+# Model for discriminative score
+class DiscriminativeClassifier(nn.Module):
+    def __init__(self, input_dim, hidden_dim=32):
+        super().__init__()
+        self.gru = nn.GRU(input_size=input_dim,hidden_size=hidden_dim,batch_first=True) # baatch first so shape winndows, length, channels fits
+        self.linear = nn.Linear(in_features=hidden_dim, out_features=1)
+
+    def forward(self, x):
+        output, h = self.gru(x) # only h is relevant with final hidden states
+        x = h[-1]
+        x = self.linear(x).squeeze(-1)
+        return x
+
+
+def calculate_discriminative_score(
+    real,
+    generated,
+    hidden_dim=128,
+    epochs=1000,
+    batch_size=128,
+    test_size=0.2,
+    learning_rate=1e-3,
+    random_state=42,
+    device = "cuda"
+):
+
+    # Support univariate and multivariate time series
+    if real.ndim == 2:
+        real = real[:, :, None]
+        generated = generated[:, :, None]
+
+    torch.manual_seed(random_state)
+
+    train_idx, test_idx = train_test_split(np.arange(real.shape[0]),test_size=test_size,random_state=random_state)
+
+
+    train_data = np.concatenate([real[train_idx],generated[train_idx]])
+    train_data_labels = np.concatenate([np.ones(len(train_idx)),np.zeros(len(train_idx))])
+    train_data = torch.tensor(train_data, dtype=torch.float32)
+    train_data_labels = torch.tensor(train_data_labels, dtype=torch.float32)
+    train_loader = DataLoader(TensorDataset(train_data, train_data_labels),batch_size=batch_size,shuffle=True)
+
+    test_data = np.concatenate([real[test_idx],generated[test_idx]])
+    test_data_labels = np.concatenate([np.ones(len(test_idx)),np.zeros(len(test_idx))])
+    test_data = torch.tensor(test_data, dtype=torch.float32)
+    test_data_labels = torch.tensor(test_data_labels, dtype=torch.float32)
+    test_loader = DataLoader(TensorDataset(test_data, test_data_labels),batch_size=batch_size,shuffle=False)
+
+    # Initialize classifier
+    model = DiscriminativeClassifier(input_dim=real.shape[2],hidden_dim=hidden_dim).to(device)
+    optimizer = torch.optim.Adam(model.parameters(),lr=learning_rate)
+    lf = nn.BCEWithLogitsLoss()
+
+    model.train()
+
+    for epoch in range(epochs):
+        for data, label in train_loader:
+            data = data.to(device)
+            label = label.to(device)
+
+            logits = model(data)
+            loss = lf(logits, label)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+    model.eval()
+
+    y_true = []
+    y_pred = []
+
+    with torch.inference_mode():
+        for data, label in test_loader:
+            data = data.to(device)
+            label = label.to(device)
+
+            logits = model(data)
+
+            predictions = (logits >= 0).float()
+
+            y_true.extend(label.cpu().numpy())
+            y_pred.extend(predictions.cpu().numpy())
+
+    accuracy = accuracy_score(y_true, y_pred)
+
+    discriminative_score = abs(0.5-accuracy)
+
+    return {
+        "accuracy": accuracy,
+        "discriminative_score": discriminative_score
+    }
+
+
+# def make_evaluator(pipe, schedule, cond, split, index, metrics=TRAIN_METRICS, seed=0,batch_size=32, num_steps=50, device="cuda"):
+#     idx0 = index[index.rep == 0].reset_index(drop=True)   # reset_index is required
+#     idx1 = index[index.rep == 1].reset_index(drop=True)
+#     kwargs = dict(batch_size=batch_size, num_steps=num_steps, seed=seed, device=device)
+#
+#     # real data of rep 0: n_samples=0 means the model is never called
+#     df0 = generate_windows(pipe, None, schedule, cond, split, idx0, n_samples=0, **kwargs)
+#     real0 = extract_windows(-1, df0, pipe)
+#     baseline = None
+#
+#     def evaluate(model):
+#         nonlocal baseline
+#         model.eval()
+#         with torch.random.fork_rng():      # keeps the training random state untouched
+#             df1 = generate_windows(pipe, model, schedule, cond, split, idx1, n_samples=1, **kwargs)
+#         real1 = extract_windows(-1, df1, pipe)
+#         gen1 = extract_windows(0, df1, pipe)
+#
+#         if baseline is None:
+#             baseline = compute_metrics(real0, real1, metrics)
+#             evaluate.baseline = baseline
+#
+#         logs = {}
+#         for name, val in compute_metrics(real0, gen1, metrics).items():
+#             for k, col in enumerate(pipe.cfg.target_cols):
+#                 logs[f"{name}/{col}"] = float(val[k])
+#                 logs[f"{name}_ratio/{col}"] = float(val[k] / (baseline[name][k] + 1e-12))
+#         return logs
+#     return evaluate
+
+
+#plotting
+
+def plot_window(df, run_id, window_start, target_cols, cond_groups, show_ctx=True,
+                max_gen=None, show_reps=False, xlabel="steps", figsize=(10, 9)):
+    w = df[(df["run_id"] == run_id) & (df["window_start"] == window_start)]
+    if w.empty:
+        raise ValueError(f"no rows for {run_id}, window_start={window_start}")
+    real = w[w["sample_id"] == -1].sort_values("step")
+    gen = w[w["sample_id"] >= 0]
+    gen_ids = sorted(gen["sample_id"].unique())[:max_gen]
+
+    others = df[(df["window_id"] == real["window_id"].iloc[0]) & (df["sample_id"] == -1)
+               & (df["run_id"] != run_id)]
+
+    panels = [(c, [c], True) for c in target_cols] + \
+             [(g, list(cols), False) for g, cols in cond_groups.items() if cols != "season"]
+    fig, axes = plt.subplots(len(panels), 1, figsize=figsize, sharex=True)
+
+    for ax, (name, cols, is_target) in zip(np.atleast_1d(axes), panels):
+        if is_target:
+            col = cols[0]
+            for n, sid in enumerate(gen_ids):
+                g = gen[gen["sample_id"] == sid].sort_values("step")
+                ax.plot(g["step"], g[col], color="tab:blue", lw=0.8, alpha=0.5,
+                        label="generated" if n == 0 else None)
+            ax.plot(real["step"], real[col], color="tab:orange", lw=1.2, label="real")
+            if show_reps:
+                    for _, o in others.groupby("run_id"):
+                        o = o.sort_values("step")
+                        ax.plot(o["step"], o[col], color="tab:orange", lw=0.8, alpha=0.5)
+
+            ctx_col = f"ctx_{col}"
+            if show_ctx and ctx_col in real and bool(real["has_ctx"].iloc[0]):
+                c = real.dropna(subset=[ctx_col])
+                K = len(c)
+                ax.plot(c["step"].to_numpy() - K, c[ctx_col], color="gray", lw=2, label="context")
+            ax.axvline(0, color="k", ls=":", lw=1)
+        else:
+            if name == "occupancy":
+                ax.stackplot(real["step"], [real[c] for c in cols], labels=cols,
+                             colors=["#239D8D", "#A8DADC"])
+            else:
+                for col in cols:
+                    ax.plot(real["step"], real[col], label=col)
+
+        ax.set_ylabel(name if not is_target else cols[0])
+        ax.legend(loc="upper right")
+
+    np.atleast_1d(axes)[-1].set_xlabel(xlabel)
+    fig.suptitle(f"{run_id}  window_start={window_start}")
+    fig.tight_layout()
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+def plot_year(df, run_id, target_cols, cond_groups=None, dynamic_cols=None, sample_ids=None,
+              start=None, end=None, resample=None, show_windows=False, figsize=(12, 9)):
+    """resample: e.g. "1h" or "1D" to average before plotting (a year at 5 min is 100k points).
+    start/end: optional timestamps to zoom in. show_windows: draw a line at every window boundary."""
+    d = df[df["run_id"] == run_id]
+    if start is not None:
+        d = d[d["ts"] >= pd.Timestamp(start)]
+    if end is not None:
+        d = d[d["ts"] < pd.Timestamp(end)]
+    if d.empty:
+        raise ValueError(f"no rows for {run_id} in that range")
+    if not cond_groups:
+        cond_groups = {c: [c] for c in (dynamic_cols or [])}
+
+    real = d[d["sample_id"] == -1].set_index("ts")
+    gens = {sid: g.set_index("ts") for sid, g in d[d["sample_id"] >= 0].groupby("sample_id")
+            if sample_ids is None or sid in sample_ids}
+    agg = (lambda s: s.resample(resample).mean()) if resample else (lambda s: s)
+
+    panels = [(c, [c], True) for c in target_cols] + \
+             [(g, list(cols), False) for g, cols in cond_groups.items() if cols != "season"]
+    fig, axes = plt.subplots(len(panels), 1, figsize=figsize, sharex=True)
+    axes = np.atleast_1d(axes)
+    bounds = real.index[real["step"] == 0] if show_windows and not real.empty else []
+
+    for ax, (name, cols, is_target) in zip(axes, panels):
+        if is_target:
+            col = cols[0]
+            for n, g in enumerate(gens.values()):
+                ax.plot(agg(g[col]), color="tab:blue", lw=0.8, alpha=0.6, zorder=0,
+                        label="generated" if n == 0 else None)
+            if not real.empty:
+                ax.plot(agg(real[col]), color="tab:orange", lw=1.0, zorder=1, label="real")
+        else:
+            for col in cols:
+                ax.plot(agg(real[col]), label=col)
+        for b in bounds:
+            ax.axvline(b, color="k", lw=0.4, alpha=0.3)
+        ax.set_ylabel(cols[0] if is_target else name)
+        ax.grid(True)
+        ax.legend(loc="upper right")
+
+    axes[-1].set_xlabel("time")
+    fig.suptitle(f"{run_id}")
+    fig.tight_layout()
 
