@@ -8,8 +8,9 @@ from src.DataSplitting import *
 
 from dataclasses import dataclass, fields
 
-'''The general Layout was based on the DDPM Pytorch implementation from https://huggingface.co/blog/annotated-diffusion
-and https://github.com/lucidrains/denoising-diffusion-pytorch. Some helper functions and the noise schedule were adopted as is while the Rest
+'''The general Layout was based on the DDPM Pytorch implementation https://github.com/lucidrains/denoising-diffusion-pytorch. 
+Additionally some design cues where adapted from https://github.com/openai/guided-diffusion/blob/main/guided_diffusion/unet.py
+Some helper functions and the noise schedule were adopted as is while the Rest
 was heavily modified for 1d timeseries use'''
 
 

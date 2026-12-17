@@ -52,13 +52,15 @@ class Block1d(nn.Module):
         self.act = nn.SiLU()
 
     def forward(self, x, scale_shift=None):
+        # Extract feature maps using learned convolutional filters
         x = self.proj(x)
+        # Normalize the feature activations
         x = self.norm(x)
-
+        # Adaptively modulate the normalized feature activations
         if exists(scale_shift):
             scale, shift = scale_shift
             x = x * (scale + 1) + shift
-
+        # Apply a nonlinear activation function
         x = self.act(x)
         return x
 
@@ -78,7 +80,7 @@ class ResnetBlock1d(nn.Module):
 
         self.res_conv = (nn.Conv1d(dim, dim_out, 1) if dim != dim_out else nn.Identity())
 
-    def forward(self, x, time_emb=None):
+    def forward(self, x, time_emb=None): #todo rename time_emd to something less contradictory
 
         scale_shift = None
         if exists(self.mlp) and exists(time_emb):

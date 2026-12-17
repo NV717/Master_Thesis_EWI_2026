@@ -15,16 +15,36 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import train_test_split
 
-def extract_windows(sample_id, sampled_windows, pipe, rep=None):
+def extract_windows(sample_id, sampled_windows, pipe, rep=None, return_static_cond=False, static_cond_cols=None):
     target_cols = list(pipe.cfg.target_cols)
     window_length = pipe.cfg.window_length
     samples = sampled_windows[sampled_windows["sample_id"] == sample_id]
     if rep is not None:
         samples = samples[samples["rep"] == rep]
-    samples = samples.sort_values(["window_id", "rep", "step"])
-    samples = samples[target_cols].to_numpy().reshape(-1, window_length, len(target_cols))
 
-    return samples
+    keys = [k for k in ["window_id", "rep", "step"] if k in samples.columns] #todo check ordering
+    samples = samples.sort_values(keys, kind="stable")
+
+    ids = samples["window_id"].to_numpy()
+    assert len(ids) % window_length == 0, "incomplete window"
+    ids = ids.reshape(-1, window_length)
+    assert (ids == ids[:, :1]).all(), "a reshaped window mixes several window_ids"
+    if rep is not None:
+        assert len(np.unique(ids[:, 0])) == len(ids), "duplicate window_id (pass rep=, or frames were concatenated)"
+
+    meta_keys = [k for k in ["run_id", "window_id", "rep"] if k in samples.columns]
+    targte_values = samples[target_cols].to_numpy().reshape(-1, window_length, len(target_cols))
+    if not return_static_cond:
+        return targte_values
+
+    meta = samples.iloc[::window_length][meta_keys].reset_index(drop=True)
+
+    static = pd.concat(pipe.split_dfs.values()).drop_duplicates("run_id").set_index("run_id")
+    if static_cond_cols is None:
+        pre = pipe.preprocessor
+        static_cond_cols = [*pre.static_cat_cols, *pre.static_cont_cols, *pre.static_bool_cols]
+    static_cond_parameters = meta.join(static[[c for c in static_cond_cols if c in static.columns]], on="run_id")
+    return targte_values, static_cond_parameters
 
 def postprocess_loads(df,rules={"Hot Water Load": (0.2, 1),  "Heating Load":   (0.2, 240)}, floor=0.01, cols=["run_id", "rep", "window_id", "sample_id"]):
     # smallest non 0 dhw = 0.21
@@ -85,6 +105,8 @@ def calculate_acd_global(real, generated, max_lag=1439, eps=1e-6):
     n_channels = real.shape[2]
     acd = np.zeros(n_channels)
 
+    max_lag = min(max_lag, real.shape[1] - 1)
+
     for d in range(n_channels):
 
         #acf fails when window is constant
@@ -111,9 +133,6 @@ def calculate_acd_global(real, generated, max_lag=1439, eps=1e-6):
 
 def calculate_acd_per_window(real, generated, max_lag=1439, eps=1e-6):
 
-    if real.shape != generated.shape:
-        raise ValueError("Real and generated shapes must match.")
-
     max_lag = min(max_lag, real.shape[1] - 1)
 
     n_channels = real.shape[2]
@@ -127,7 +146,6 @@ def calculate_acd_per_window(real, generated, max_lag=1439, eps=1e-6):
 
         valid = real_valid & gen_valid
 
-        print(f"Channel {d}: Skipped {(~valid).sum()} window pairs")
 
         if not np.any(valid):
             acd[d] = np.nan
@@ -226,14 +244,24 @@ def calculate_dcr_nndr(train, generated):
         nndr[:, d] = np.divide(
             distances[:, 0],
             distances[:, 1],
-            out=np.full(n_generated, np.nan),
+            out=np.full(n_generated, np.nan), # todo usee NNDR definition from here https://apxml.com/courses/evaluating-synthetic-data-quality/chapter-4-privacy-assessment-techniques/distance-based-privacy-metrics
             where=distances[:, 1] > 0
         )
 
     return dcr, nndr
 
 
+from scipy.spatial.distance import pdist, cdist
 
+
+def calculate_icd(data):
+    n_samples = data.shape[0]
+    n_channels = data.shape[2]
+    icd = np.zeros(n_channels)
+    for d in range(n_channels):
+        distances = pdist( data[:, :, d],metric="euclidean") # faster than cdist
+        icd[d] = 2 * distances.sum() / n_samples**2 # *2 since cdist only returs half the matrix
+    return icd
 
 
 def calculate_mean_correlation(data, eps=1e-6):
@@ -359,35 +387,113 @@ def calculate_discriminative_score(
     }
 
 
-# def make_evaluator(pipe, schedule, cond, split, index, metrics=TRAIN_METRICS, seed=0,batch_size=32, num_steps=50, device="cuda"):
-#     idx0 = index[index.rep == 0].reset_index(drop=True)   # reset_index is required
-#     idx1 = index[index.rep == 1].reset_index(drop=True)
-#     kwargs = dict(batch_size=batch_size, num_steps=num_steps, seed=seed, device=device)
-#
-#     # real data of rep 0: n_samples=0 means the model is never called
-#     df0 = generate_windows(pipe, None, schedule, cond, split, idx0, n_samples=0, **kwargs)
-#     real0 = extract_windows(-1, df0, pipe)
-#     baseline = None
-#
-#     def evaluate(model):
-#         nonlocal baseline
-#         model.eval()
-#         with torch.random.fork_rng():      # keeps the training random state untouched
-#             df1 = generate_windows(pipe, model, schedule, cond, split, idx1, n_samples=1, **kwargs)
-#         real1 = extract_windows(-1, df1, pipe)
-#         gen1 = extract_windows(0, df1, pipe)
-#
-#         if baseline is None:
-#             baseline = compute_metrics(real0, real1, metrics)
-#             evaluate.baseline = baseline
-#
-#         logs = {}
-#         for name, val in compute_metrics(real0, gen1, metrics).items():
-#             for k, col in enumerate(pipe.cfg.target_cols):
-#                 logs[f"{name}/{col}"] = float(val[k])
-#                 logs[f"{name}_ratio/{col}"] = float(val[k] / (baseline[name][k] + 1e-12))
-#         return logs
-#     return evaluate
+import numpy as np
+
+
+def calculate_energy_errors(real, generated, pipe, eps=1e-6):
+
+    dt = pd.Timedelta(pipe.cfg.resolution) / pd.Timedelta("1h")
+
+    # consumption
+    real_energy = np.sum(real, axis=1) * dt
+    gen_energy = np.sum(generated, axis=1) * dt
+    energy_error = np.mean(np.abs(real_energy - gen_energy), axis=0)
+
+    # Peak
+    real_peak = np.max(real, axis=1)
+    gen_peak = np.max(generated, axis=1)
+    peak_error = np.mean(np.abs(real_peak - gen_peak), axis=0)
+
+    # Zero consumption
+    real_zero = np.mean(np.abs(real) <= eps, axis=1)
+    gen_zero = np.mean(np.abs(generated) <= eps, axis=1)
+    zero_error = np.mean(np.abs(real_zero - gen_zero), axis=0)
+
+    # load factor
+    real_mean = np.mean(real, axis=1)
+    gen_mean = np.mean(generated, axis=1)
+
+    real_lf = np.divide(real_mean, real_peak, out=np.zeros_like(real_mean), where=real_peak > eps)
+    gen_lf = np.divide(gen_mean, gen_peak, out=np.zeros_like(gen_mean), where=gen_peak > eps)
+    load_factor_error = np.mean(np.abs(real_lf - gen_lf), axis=0)
+
+    normalized_energy_error = np.divide(
+        energy_error,
+        real_energy.mean(axis=0),
+        out=np.full_like(energy_error, np.nan),
+        where=real_energy.mean(axis=0) > eps
+    )
+
+    normalized_peak_error = np.divide(
+        peak_error,
+        real_peak.mean(axis=0),
+        out=np.full_like(peak_error, np.nan),
+        where=real_peak.mean(axis=0) > eps
+    )
+
+    return {
+        "normalized_energy_error": normalized_energy_error,
+        "normalized_peak_error": normalized_peak_error,
+        "zero_error": zero_error,
+        "load_factor_error": load_factor_error
+    }
+
+
+#logging metrics for training
+TRAIN_METRICS = ("wd_window", "wd_step", "acd_global", "acd_window", "energy")
+
+def compute_metrics(real, gen, pipe, metrics=TRAIN_METRICS):
+    out = {}
+    if "wd_window" in metrics:
+        out["wd_window"] = wd_per_window(real, gen).mean(axis=0)        # (n_win, C) -> (C,)
+    if "wd_step" in metrics:
+        out["wd_step"] = wd_per_step(real, gen).mean(axis=0)            # (L, C)     -> (C,)
+    if "acd_global" in metrics:
+        out["acd_global"] = calculate_acd_global(real, gen)
+    if "acd_window" in metrics:
+        out["acd_window"] = calculate_acd_per_window(real, gen)
+    if "energy" in metrics:
+        out.update(calculate_energy_errors(real, gen, pipe))                  # 4 entries, each (C,)
+    return out
+
+
+def make_evaluator(pipe, schedule, cond, split, index, metrics=TRAIN_METRICS,
+                   seed=0, batch_size=32, num_steps=50, device="cuda"):
+    kw = dict(batch_size=batch_size, num_steps=num_steps, seed=seed, device=device)
+    idx0 = index[index.rep == 0].reset_index(drop=True)
+    idx1 = index[index.rep == 1].reset_index(drop=True)
+    ids0 = np.sort(idx0["window_id"].to_numpy())
+    ids1 = np.sort(idx1["window_id"].to_numpy())
+    assert np.array_equal(ids0, ids1), "rep 0 and rep 1 do not cover the same windows"
+    assert len(np.unique(ids0)) == len(ids0), "window_id not unique within a rep"
+    cols = list(pipe.cfg.target_cols)
+
+    # real data only: n_samples=0, the model is never called
+    df0 = generate_windows(pipe, None, schedule, cond, split, idx0, n_samples=0, **kw)
+    real0 = extract_windows(-1, df0, pipe)
+    state = {}
+
+    def evaluate(model):
+        model.eval()
+        with torch.random.fork_rng():                       # leave the training RNG alone
+            df1 = generate_windows(pipe, model, schedule, cond, split, idx1, n_samples=1, **kw)
+        real1 = extract_windows(-1, df1, pipe)
+        gen1 = extract_windows(0, df1, pipe)
+
+        if "baseline" not in state:                         # real vs real noise floor, computed once
+            state["baseline"] = compute_metrics(real0, real1, pipe, metrics)
+            evaluate.baseline = state["baseline"]
+
+        logs = {}
+        for name, val in compute_metrics(real0, gen1, pipe, metrics).items():
+            base = state["baseline"][name]
+            for k, col in enumerate(cols):
+                logs[f"{name}/{col}"] = float(val[k])
+                logs[f"{name}_ratio/{col}"] = float(val[k] / (base[k] + 1e-12))
+        return logs
+
+    return evaluate
+
 
 
 #plotting

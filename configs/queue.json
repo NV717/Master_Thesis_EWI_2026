@@ -1,0 +1,9 @@
+{
+  "runs": [
+    "20261216_203754_97eea3_Unet1d_electricityhotwaterheating_batch256_epochs5_ampTrue_lr_high",
+    "20261216_203814_770621_Unet1d_electricityhotwaterheating_batch256_epochs5_ampTrue_lr_low"
+
+  ]
+}
+
+
