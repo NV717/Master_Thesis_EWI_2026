@@ -1,10 +1,14 @@
-import json, os, sys
+import json
+import sys
+import os
+import random
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.chdir(ROOT / "notebooks")
 
+import numpy as np
 import torch, wandb
 from src.ConditioningDropout import CondDropout
 from src.DataPipeline import DataPipeline
@@ -13,12 +17,22 @@ from src.Diffusion import DiffusionSchedule
 from src.trainloop import build_model, build_optimizer, build_ema, train, build_scheduler
 from src.Evaluation import make_evaluator
 
+def make_seeds(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+
+
 def main():
     wandb.login()
     torch.set_float32_matmul_precision("high")
     run_dir = ROOT / "outputs" / "runs" / sys.argv[1]
     c = json.loads((run_dir / "config.json").read_text())
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if c.get("seed") is not None:
+        make_seeds(c["seed"])
 
     pipe = DataPipeline.load_files(run_dir / "data", load_split_manifests(c["manifests"]))
     cond = CondDropout.from_config(pipe.cfg)
