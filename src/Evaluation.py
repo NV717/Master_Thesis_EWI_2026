@@ -6,14 +6,19 @@ from src.DataSets import build_norm_factors
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
-from scipy.stats import wasserstein_distance, skew, kurtosis
-from src.Inference import generate_windows
+from scipy.stats import wasserstein_distance, skew, kurtosis, spearmanr
+from sklearn.manifold import TSNE
+from sklearn.decomposition import PCA
+from tqdm import tqdm
+import seaborn as sns
+from src.Inference import generate_windows, original_units
 import matplotlib.pyplot as plt
 from statsmodels.tsa.stattools import acf
 from itertools import combinations
 from sklearn.neighbors import NearestNeighbors
 from sklearn.metrics import accuracy_score
 from sklearn.model_selection import train_test_split
+
 
 def extract_windows(sample_id, sampled_windows, pipe, rep=None, return_static_cond=False, static_cond_cols=None):
     target_cols = list(pipe.cfg.target_cols)
@@ -112,109 +117,96 @@ def calculate_acd_global(real, generated, max_lag=1439, eps=1e-6):
         #acf fails when window is constant
         real_valid = np.std(real[:, :, d], axis=1) > eps
         gen_valid = np.std(generated[:, :, d], axis=1) > eps
-
         valid = real_valid & gen_valid
-
         if not np.any(valid):
             acd[d] = np.nan
             continue
 
         real_acf = np.mean([acf(window, nlags=max_lag, fft=True)[1:] for window in real[valid, :, d]], axis=0)
-
         gen_acf = np.mean([acf(window, nlags=max_lag, fft=True)[1:]for window in generated[valid, :, d]], axis=0)
-
-
-        #acd[d] = np.mean(np.abs(real_acf - gen_acf))
-        # difference like in tsgbench
-        acd[d] = np.linalg.norm(real_acf - gen_acf, ord=2)
-
+        acd[d] = np.mean(np.abs(real_acf - gen_acf))
     return acd
 
 
 def calculate_acd_per_window(real, generated, max_lag=1439, eps=1e-6):
-
     max_lag = min(max_lag, real.shape[1] - 1)
-
     n_channels = real.shape[2]
     acd = np.zeros(n_channels)
 
     for d in range(n_channels):
-
-        # Identify valid window pairs
         real_valid = np.std(real[:, :, d], axis=1) > eps
         gen_valid = np.std(generated[:, :, d], axis=1) > eps
-
         valid = real_valid & gen_valid
-
 
         if not np.any(valid):
             acd[d] = np.nan
             continue
 
         # Calculate individual ACFs
-        real_acfs = np.array([
-            acf(window, nlags=max_lag, fft=True)[1:]
-            for window in real[valid, :, d]
-        ])
+        real_acfs = np.array([acf(window, nlags=max_lag, fft=True)[1:] for window in real[valid, :, d]])
+        gen_acfs = np.array([acf(window, nlags=max_lag, fft=True)[1:] for window in generated[valid, :, d]])
 
-        gen_acfs = np.array([
-            acf(window, nlags=max_lag, fft=True)[1:]
-            for window in generated[valid, :, d]
-        ])
+        # MAE for each window pair
+        window_acd = np.mean(np.abs(real_acfs - gen_acfs), axis=1)
 
-        # Calculate MAE for each window pair
-        window_acd = np.mean(
-            np.abs(real_acfs - gen_acfs), axis=1
-        )
-
-        # Average across window pairs
         acd[d] = np.mean(window_acd)
 
     return acd
 
-def calculate_correlation_difference(real, generated, eps=1e-6):
-    if real.shape != generated.shape:
-        raise ValueError("Real and generated shapes must match.")
+# correlation stuff
+def aggregate_temporal_resolution(data, interval):
+    n_windows, length, n_channels = data.shape
+    if length % interval != 0:
+        raise ValueError("Window length must be divisible by interval")
+
+    aggregated = data.reshape(n_windows,length // interval,interval,n_channels).mean(axis=2)
+    return aggregated
+
+def calculate_correlation_statistics(real, generated,method="pearson", eps=1e-6):
     n_channels = real.shape[2]
-
     channel_pairs = list(combinations(range(n_channels), 2))
-    cd = np.zeros(len(channel_pairs))
-    for p, (i, j) in enumerate(channel_pairs):
 
-        # Identify valid window pairs
-        real_valid = (
-            (np.std(real[:, :, i], axis=1) > eps) &
-            (np.std(real[:, :, j], axis=1) > eps)
-        )
+    def correlation(x, y):
+        if method == "pearson":
+            return np.corrcoef(x, y)[0, 1]
+        return spearmanr(x, y).statistic
 
-        gen_valid = (
-            (np.std(generated[:, :, i], axis=1) > eps) &
-            (np.std(generated[:, :, j], axis=1) > eps)
-        )
+    results = {}
+
+    for i, j in channel_pairs:
+
+        real_valid = ((np.std(real[:, :, i], axis=1) > eps) &(np.std(real[:, :, j], axis=1) > eps))
+
+        gen_valid = ((np.std(generated[:, :, i], axis=1) > eps) & (np.std(generated[:, :, j], axis=1) > eps))
 
         valid = real_valid & gen_valid
 
-        print(f"Channels {i}-{j}: Skipped {(~valid).sum()} window pairs")
+        real_corrs = np.array([correlation(window[:, i], window[:, j]) for window in real[valid]])
 
-        if not np.any(valid):
-            cd[p] = np.nan
-            continue
+        gen_corrs = np.array([correlation(window[:, i], window[:, j]) for window in generated[valid]])
 
-        # Calculate individual Pearson correlations #todo check pearson vs spearman
-        real_corrs = np.array([
-            np.corrcoef(window[:, i], window[:, j])[0, 1]
-            for window in real[valid]
-        ])
+        results[(i, j)] = {
+            "real_corrs": real_corrs,
+            "gen_corrs": gen_corrs,
 
-        gen_corrs = np.array([
-            np.corrcoef(window[:, i], window[:, j])[0, 1]
-            for window in generated[valid]
-        ])
+            "distribution_wd": wasserstein_distance(real_corrs, gen_corrs),
 
-        # Window-wise mean absolute difference
-        cd[p] = np.mean(np.abs(real_corrs - gen_corrs))
+            "real_mean": np.mean(real_corrs),
+            "gen_mean": np.mean(gen_corrs),
 
-    return cd
+            "real_mean_abs": np.mean(np.abs(real_corrs)),
+            "gen_mean_abs": np.mean(np.abs(gen_corrs)),
+
+            "real_std": np.std(real_corrs),
+            "gen_std": np.std(gen_corrs),
+
+            "paired_cd": np.mean( np.abs(real_corrs - gen_corrs)),
+
+            "global_cd": np.abs( np.mean(real_corrs) - np.mean(gen_corrs)),
+
+            "valid_fraction": np.mean(valid)
+        }
+    return results
 
 def calculate_dcr_nndr(train, generated):
 
@@ -250,6 +242,48 @@ def calculate_dcr_nndr(train, generated):
 
     return dcr, nndr
 
+@torch.inference_mode()
+def dcr_nndr_for_whole_traindataset(pipe, comparison_data,split="train", batchsize=256, num_workers=8, device="cuda"):
+    comp_datasets = {name: torch.as_tensor(value, dtype=torch.float32, device=device).permute(2,0,1).contiguous() for name, value in comparison_data.items()} #C, W, L so energy domain is better accesible
+    best_distance = {name: torch.full((*value.shape[:2],2),float("inf"), device=device) for name, value in comp_datasets.items()}
+
+    loader = pipe.dataloader(pipe.dataset(split), batchsize=batchsize, num_workers=num_workers)
+
+    for batch in tqdm(loader):
+        train = torch.as_tensor(original_units(batch["target"], pipe.target_scaler, batch["target_norm"]), dtype=torch.float32, device=device)# B, C, L
+        for name, value in comp_datasets.items():
+            for i in range(value.shape[0]):
+                distance = torch.cdist(value[i], train[:,i])
+                best_distance[name][i] = torch.cat([best_distance[name][i], distance], dim=1).topk(2, largest=False).values
+
+    out = {}
+    for name, value in best_distance.items():
+        distance1 = value[...,0].T.cpu().numpy()
+        distance2 = value[...,1].T.cpu().numpy()
+        nndr = np.divide(distance1, distance2, out=np.full_like(distance1, np.nan), where=distance2 > 0)
+        out[name] = (distance1, nndr)
+
+
+    rows = []
+    for name, (dcr, nndr) in out.items():
+        active = comparison_data[name].max(axis=1) > 0.01
+        inactive_share = 1 - active.mean(axis=0)
+        median_dcr = np.nanmedian(np.where(active, dcr, np.nan), axis=0)
+        median_nndr = np.nanmedian(np.where(active, nndr, np.nan), axis=0)
+
+        for i in range(len(inactive_share)):
+            rows.append({
+                "dataset": name,
+                "channel": i,
+                "inactive_share": inactive_share[i],
+                "DCR": median_dcr[i],
+                "NNDR": median_nndr[i]
+            })
+
+    df = pd.DataFrame(rows)
+
+    return out, df
+
 
 from scipy.spatial.distance import pdist, cdist
 
@@ -262,37 +296,6 @@ def calculate_icd(data):
         distances = pdist( data[:, :, d],metric="euclidean") # faster than cdist
         icd[d] = 2 * distances.sum() / n_samples**2 # *2 since cdist only returs half the matrix
     return icd
-
-
-def calculate_mean_correlation(data, eps=1e-6):
-
-    n_channels = data.shape[2]
-    channel_pairs = list(combinations(range(n_channels), 2))
-
-    mean_corr = np.zeros(len(channel_pairs))
-
-    for p, (i, j) in enumerate(channel_pairs):
-
-        # Exclude windows where either channel is constant
-        valid = (
-            (np.std(data[:, :, i], axis=1) > eps) &
-            (np.std(data[:, :, j], axis=1) > eps)
-        )
-
-        if not np.any(valid):
-            mean_corr[p] = np.nan
-            continue
-
-        # Calculate Pearson correlation for each valid window
-        corrs = np.array([
-            np.corrcoef(window[:, i], window[:, j])[0, 1]
-            for window in data[valid]
-        ])
-
-        # Average across windows
-        mean_corr[p] = np.mean(corrs)
-
-    return mean_corr
 
 # Model for discriminative score
 class DiscriminativeClassifier(nn.Module):
@@ -442,7 +445,7 @@ def calculate_energy_errors(real, generated, pipe, eps=1e-6):
 #logging metrics for training
 TRAIN_METRICS = ("wd_window", "wd_step", "acd_global", "acd_window", "energy")
 
-def compute_metrics(real, gen, pipe, metrics=TRAIN_METRICS):
+def compute_train_metrics(real, gen, pipe, metrics=TRAIN_METRICS):
     out = {}
     if "wd_window" in metrics:
         out["wd_window"] = wd_per_window(real, gen).mean(axis=0)        # (n_win, C) -> (C,)
@@ -481,11 +484,11 @@ def make_evaluator(pipe, schedule, cond, split, index, metrics=TRAIN_METRICS,
         gen1 = extract_windows(0, df1, pipe)
 
         if "baseline" not in state:                         # real vs real noise floor, computed once
-            state["baseline"] = compute_metrics(real0, real1, pipe, metrics)
+            state["baseline"] = compute_train_metrics(real0, real1, pipe, metrics)
             evaluate.baseline = state["baseline"]
 
         logs = {}
-        for name, val in compute_metrics(real0, gen1, pipe, metrics).items():
+        for name, val in compute_train_metrics(real0, gen1, pipe, metrics).items():
             base = state["baseline"][name]
             for k, col in enumerate(cols):
                 logs[f"{name}/{col}"] = float(val[k])
@@ -493,6 +496,55 @@ def make_evaluator(pipe, schedule, cond, split, index, metrics=TRAIN_METRICS,
         return logs
 
     return evaluate
+# metrics for full evauation afterwards
+
+def compute_all_metrics(real, gen, pipe, discscore=True):
+    target_columns = list(pipe.cfg.target_cols)
+    correlation_pairs = [f"{a} | {b}" for a, b in combinations(target_columns, 2)]
+    domain_results = lambda v: pd.Series(v, index=target_columns)
+    pair_results = lambda v: pd.Series(v, index=correlation_pairs)
+
+    metrics ={name: domain_results(v) for name, v in compute_train_metrics(real, gen, pipe).items()}
+
+    # distance metrics
+    icd_real = calculate_icd(real)
+    metrics["diversity_ratio"] = domain_results(calculate_icd(gen) / np.where(icd_real > 0, icd_real, np.nan))
+
+    # discriminative score
+
+    if discscore:
+        score= calculate_discriminative_score(real,gen)
+        for name, values in score.items():
+            metrics[name] = pd.Series({"all": values})
+
+
+    return pd.concat(metrics).rename_axis(["metric", "channel"])
+
+def full_eval(real, gen, real_ref, pipe, discscore=True, ratio=True):
+    kw = dict(pipe=pipe, discscore=discscore)
+    baseline = None if real_ref is None else compute_all_metrics(real, real_ref, **kw)
+    dfs = []
+    for variant, gen in gen.items():
+        df = compute_all_metrics(real, gen, **kw).to_frame("value")
+        if baseline is not None:
+            df["baseline"] = baseline
+            if ratio:
+                df["ratio"] = df["value"] / (df["baseline"] + 1e-12)
+        dfs.append(df.assign(variant=variant).reset_index())
+
+    res = pd.concat(dfs, ignore_index=True)
+    table = res.pivot(index=["metric", "channel"],columns="variant",values="value")
+    if "baseline" in res.columns:
+        table.insert(0, "baseline",res.groupby(["metric", "channel"])["baseline"].first())
+
+    if "ratio" in res.columns:
+        table.insert(0, "ratio",res.groupby(["metric", "channel"])["ratio"].first())
+
+    table.columns.name = None
+
+    return table
+
+
 
 
 
@@ -548,11 +600,9 @@ def plot_window(df, run_id, window_start, target_cols, cond_groups, show_ctx=Tru
     fig.suptitle(f"{run_id}  window_start={window_start}")
     fig.tight_layout()
 
-import numpy as np
-import matplotlib.pyplot as plt
 
 def plot_year(df, run_id, target_cols, cond_groups=None, dynamic_cols=None, sample_ids=None,
-              start=None, end=None, resample=None, show_windows=False, figsize=(12, 9)):
+              start=None, end=None, resample=None, show_windows=False, figsize=(8, 9)):
     """resample: e.g. "1h" or "1D" to average before plotting (a year at 5 min is 100k points).
     start/end: optional timestamps to zoom in. show_windows: draw a line at every window boundary."""
     d = df[df["run_id"] == run_id]
@@ -597,3 +647,157 @@ def plot_year(df, run_id, target_cols, cond_groups=None, dynamic_cols=None, samp
     fig.suptitle(f"{run_id}")
     fig.tight_layout()
 
+# visualisation metric
+
+def visualize_data_old(
+    real,
+    generated,
+    metric=("pca","tsne","distribution"),
+    sample_no=1000,
+    perplexity=30,
+    random_state=42,
+    title=None,
+
+):
+
+    sample_no = min(sample_no, len(real))
+    rng = np.random.default_rng(random_state)
+    idx = rng.permutation(len(real))[:sample_no]
+
+    real = real[idx]
+    generated = generated[idx]
+    real = real.reshape(sample_no, -1)
+    generated = generated.reshape(sample_no, -1)
+
+
+
+    if metric=="pca":
+        pca = PCA(n_components=2, random_state=random_state)
+        pca.fit(real)
+        real_pca = pca.transform(real)
+        gen_pca = pca.transform(generated)
+
+        fig, axes = plt.subplots(1, figsize=(5, 4))
+        axes.scatter(
+            real_pca[:, 0], real_pca[:, 1],
+            color="C0", alpha=0.5, s=10, label="Real"
+        )
+
+        axes.scatter(
+            gen_pca[:, 0], gen_pca[:, 1],
+            color="C1", alpha=0.5, s=10, label="Generated"
+        )
+        axes.set_title("PCA")
+        axes.set_xlabel("PC 1")
+        axes.set_ylabel("PC 2")
+        axes.legend()
+
+
+    if metric == "tsne":
+        data = np.concatenate([real, generated], axis=0)
+        tsne = TSNE(n_components=2,perplexity=perplexity,learning_rate="auto",init="pca",random_state=random_state)
+        embedding = tsne.fit_transform(data)
+        real_tsne = embedding[:sample_no]
+        gen_tsne = embedding[sample_no:]
+
+        fig, axes = plt.subplots(1, figsize=(5, 4))
+
+        axes.scatter(
+            real_tsne[:, 0], real_tsne[:, 1],
+            color="C0", alpha=0.5, s=10, label="Real"
+        )
+
+        axes.scatter(
+            gen_tsne[:, 0], gen_tsne[:, 1],
+            color="C1", alpha=0.5, s=10, label="Generated"
+        )
+
+        axes.set_title("t-SNE")
+        axes.set_xticks([])
+        axes.set_yticks([])
+        axes.legend()
+
+    if metric=="distribution":
+        fig, axes = plt.subplots(1, figsize=(5, 4))
+        sns.kdeplot(
+            real.flatten(),
+            color="C0",
+            linewidth=2,
+            label="Real",
+            ax=axes
+        )
+
+        sns.kdeplot(
+            generated.flatten(),
+            color="C1",
+            linewidth=2,
+            linestyle="--",
+            label="Generated",
+            ax=axes
+        )
+
+        axes.set_title("Marginal Distribution")
+        axes.set_xlabel("Value")
+        axes.set_ylabel("Density")
+        axes.legend()
+
+    if title is not None:
+        fig.suptitle(title)
+
+    plt.tight_layout()
+    plt.show()
+
+def plot_correlation_distr(corr_analysis_results, intervals=[1, 15, 60]):
+    channel_pairs = [(0, 1), (0, 2), (1, 2)]
+
+    labels = [
+        "Electricity - DHW",
+        "Electricity - Heating",
+        "DHW - Heating"
+    ]
+
+    fig, axes = plt.subplots(
+        len(intervals),
+        len(channel_pairs),
+        figsize=(14, 9),
+        sharex=True,
+        squeeze=False
+    )
+
+    for row, interval in enumerate(intervals):
+
+        for col, (pair, label) in enumerate(zip(channel_pairs, labels)):
+            ax = axes[row, col]
+
+            real_corrs = corr_analysis_results[interval][pair]["real_corrs"]
+            gen_corrs = corr_analysis_results[interval][pair]["gen_corrs"]
+
+            sns.kdeplot(
+                real_corrs,
+                color="C0",
+                label="Real",
+                linewidth=2,
+                clip=(-1, 1),
+                ax=ax
+            )
+
+            sns.kdeplot(
+                gen_corrs,
+                color="C1",
+                label="Generated",
+                linewidth=2,
+                linestyle="--",
+                clip=(-1, 1),
+                ax=ax
+            )
+
+            ax.set_title(f"{label} | {interval} min")
+            ax.set_xlim(-1, 1)
+            ax.set_xlabel("Pearson correlation")
+            ax.set_ylabel("Density")
+            ax.axvline(0, color="gray", linestyle=":", alpha=0.5)
+            ax.legend()
+            ax.grid(alpha=0.2)
+
+    plt.tight_layout()
+    plt.show()

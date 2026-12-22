@@ -18,7 +18,7 @@ def original_units(x, scaler, norm):
 @torch.inference_mode()
 def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, batch_size=32,
                      sampler="dpm", num_steps=50, seed=0, clip_range="auto",
-                     keep=None, device="cuda",edit=None):
+                     keep=None, device="cuda",edit=None, num_workers=0):
     cfg = pipe.cfg
     #todo boolean flag for validation sample
     length = cfg.window_length
@@ -28,7 +28,7 @@ def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, bat
     if isinstance(clip_range, str) and clip_range == "auto":
         clip_range = pipe.x0_minmax()
 
-    dl = pipe.dataloader(pipe.windowdataset(split, index), batchsize=batch_size, num_workers=0)
+    dl = pipe.dataloader(pipe.windowdataset(split, index), batchsize=batch_size, num_workers=num_workers)
     ts_step = pd.Timedelta(cfg.resolution).value
     frames = []
 
