@@ -105,7 +105,7 @@ def read_extra(path, cols, cfg):
 # todo batch several runs together
 @torch.inference_mode()
 def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sampler="dpm",
-                   num_steps=100, seed=0, clip_range="auto", keep=None, device="cuda", outdir=None,extra_cols=()):
+                   num_steps=100, seed=0, clip_range="auto", keep=None, device="cuda", outdir=None,extra_cols=(),postprocess=None):
     cfg = pipe.cfg
     window_length = cfg.window_length
     n_target_cols = len(cfg.target_cols)
@@ -121,9 +121,10 @@ def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sample
     extra_cols = [c for c in extra_cols if c not in cfg.dynamic_cond_cols]
 
     for run_id in tqdm(meta.index):
-        out = Path(outdir) / f"run_id={run_id}" / "part.parquet" if outdir else None
-        if out is not None and out.exists():
-            continue
+        if outdir:
+            files = {sid: Path(outdir) / ("real" if sid == -1 else f"sample_{sid}") / f"{run_id}.parquet" for sid in range(-1, n_samples)}
+            if all(f.exists() for f in files.values()):
+                continue
 
         target, condition_raw, days, run_length = year_conditions(ds, run_id, path_by_run[run_id], window_length)
         dyn_days = [d.repeat(n_samples, 1, 1).to(device) for d in days]
@@ -166,13 +167,23 @@ def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sample
             df[extra_cols] = np.tile(ex.to_numpy(np.float32),
                                      (n_samples + 1, 1))  # same real series for every sample_id
 
-        if out is None:
-            frames.append(df)
-        else:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            df.to_parquet(out, compression="zstd", index=False)
+        if postprocess is not None:
+            df = postprocess(df)
 
-    return pd.concat(frames, ignore_index=True) if outdir is None else None
+        if outdir is None:
+            frames.append(df)
+            continue
+
+        for sid, year in df.assign(timestamp=df["ts"]).groupby("sample_id"):
+            files[sid].parent.mkdir(parents=True, exist_ok=True)
+            year.to_parquet(files[sid], compression="zstd", index=False)
+
+    if outdir is None:
+        return pd.concat(frames, ignore_index=True)
+
+    manifest = pipe.split_dfs[split]
+    manifest[manifest["run_id"].isin(meta.index)].to_csv(Path(outdir) / "manifest.csv", index=False)
+
 
 def output_df(run_id, ts, window_length, conditions, series, cfg, has_ctx=None):
     run_length = len(ts)

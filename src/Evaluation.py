@@ -267,7 +267,7 @@ def dcr_nndr_for_whole_traindataset(pipe, comparison_data,split="train", batchsi
     rows = []
     for name, (dcr, nndr) in out.items():
         active = comparison_data[name].max(axis=1) > 0.01
-        inactive_share = 1 - active.mean(axis=0)
+        inactive_share = 1 - active.mean(axis=0) #todo use mean dcr
         median_dcr = np.nanmedian(np.where(active, dcr, np.nan), axis=0)
         median_nndr = np.nanmedian(np.where(active, nndr, np.nan), axis=0)
 
@@ -315,7 +315,7 @@ def calculate_discriminative_score(
     real,
     generated,
     hidden_dim=128,
-    epochs=1000,
+    epochs=100,
     batch_size=128,
     test_size=0.2,
     learning_rate=1e-3,
@@ -328,10 +328,14 @@ def calculate_discriminative_score(
         real = real[:, :, None]
         generated = generated[:, :, None]
 
+    mean = real.mean(axis=(0, 1), keepdims=True)
+    std = real.std(axis=(0, 1), keepdims=True) + 1e-8
+    real = (real - mean) / std
+    generated = (generated - mean) / std
+
     torch.manual_seed(random_state)
 
     train_idx, test_idx = train_test_split(np.arange(real.shape[0]),test_size=test_size,random_state=random_state)
-
 
     train_data = np.concatenate([real[train_idx],generated[train_idx]])
     train_data_labels = np.concatenate([np.ones(len(train_idx)),np.zeros(len(train_idx))])
@@ -390,8 +394,6 @@ def calculate_discriminative_score(
     }
 
 
-import numpy as np
-
 
 def calculate_energy_errors(real, generated, pipe, eps=1e-6):
 
@@ -420,23 +422,9 @@ def calculate_energy_errors(real, generated, pipe, eps=1e-6):
     gen_lf = np.divide(gen_mean, gen_peak, out=np.zeros_like(gen_mean), where=gen_peak > eps)
     load_factor_error = np.mean(np.abs(real_lf - gen_lf), axis=0)
 
-    normalized_energy_error = np.divide(
-        energy_error,
-        real_energy.mean(axis=0),
-        out=np.full_like(energy_error, np.nan),
-        where=real_energy.mean(axis=0) > eps
-    )
-
-    normalized_peak_error = np.divide(
-        peak_error,
-        real_peak.mean(axis=0),
-        out=np.full_like(peak_error, np.nan),
-        where=real_peak.mean(axis=0) > eps
-    )
-
     return {
-        "normalized_energy_error": normalized_energy_error,
-        "normalized_peak_error": normalized_peak_error,
+        "energy_sum_error": energy_error,
+        "energy_peak_error": peak_error,
         "zero_error": zero_error,
         "load_factor_error": load_factor_error
     }
@@ -500,52 +488,66 @@ def make_evaluator(pipe, schedule, cond, split, index, metrics=TRAIN_METRICS,
 
 def compute_all_metrics(real, gen, pipe, discscore=True):
     target_columns = list(pipe.cfg.target_cols)
-    correlation_pairs = [f"{a} | {b}" for a, b in combinations(target_columns, 2)]
     domain_results = lambda v: pd.Series(v, index=target_columns)
-    pair_results = lambda v: pd.Series(v, index=correlation_pairs)
-
     metrics ={name: domain_results(v) for name, v in compute_train_metrics(real, gen, pipe).items()}
 
-    # distance metrics
-    icd_real = calculate_icd(real)
-    metrics["diversity_ratio"] = domain_results(calculate_icd(gen) / np.where(icd_real > 0, icd_real, np.nan))
+    # icd
+    metrics["icd"] = domain_results(calculate_icd(gen))
+
 
     # discriminative score
 
     if discscore:
-        score= calculate_discriminative_score(real,gen)
-        for name, values in score.items():
-            metrics[name] = pd.Series({"all": values})
+        scores = {"all": calculate_discriminative_score(real, gen)}
+        for d, col in enumerate(target_columns):
+            scores[col] = calculate_discriminative_score(real[:, :, d], gen[:, :, d])
+
+        for name in ("accuracy", "discriminative_score"):
+            metrics[name] = pd.Series({channel: s[name] for channel, s in scores.items()})
 
 
     return pd.concat(metrics).rename_axis(["metric", "channel"])
 
 def full_eval(real, gen, real_ref, pipe, discscore=True, ratio=True):
     kw = dict(pipe=pipe, discscore=discscore)
-    baseline = None if real_ref is None else compute_all_metrics(real, real_ref, **kw)
-    dfs = []
-    for variant, gen in gen.items():
-        df = compute_all_metrics(real, gen, **kw).to_frame("value")
-        if baseline is not None:
-            df["baseline"] = baseline
-            if ratio:
-                df["ratio"] = df["value"] / (df["baseline"] + 1e-12)
-        dfs.append(df.assign(variant=variant).reset_index())
+    table = pd.DataFrame({name: compute_all_metrics(real, g, **kw) for name, g in gen.items()})
 
-    res = pd.concat(dfs, ignore_index=True)
-    table = res.pivot(index=["metric", "channel"],columns="variant",values="value")
-    if "baseline" in res.columns:
-        table.insert(0, "baseline",res.groupby(["metric", "channel"])["baseline"].first())
+    if real_ref is not None:
+        baseline = compute_all_metrics(real, real_ref, **kw)
+        if ratio:
+            for name in gen:
+                table[f"ratio_{name}"] = table[name] / (baseline + 1e-12)
+        table.insert(0, "baseline", baseline)
 
-    if "ratio" in res.columns:
-        table.insert(0, "ratio",res.groupby(["metric", "channel"])["ratio"].first())
+    return table.sort_index()
 
-    table.columns.name = None
+def evaluate_everything(real, gens, real_ref, pipe, run_dir, split="train"):
+    cols = list(pipe.cfg.target_cols)
+    eval_table = full_eval(real=real, gen=gens, real_ref=real_ref, pipe=pipe, discscore=True)
+    eval_table["real0"] = pd.Series(calculate_icd(real),index=pd.MultiIndex.from_product([["icd"], cols]))
 
-    return table
+    intervals = [1, 15, 60]
+    corr_results, rows = {}, []
+    for name, gen in {"baseline": real_ref, **gens}.items():
+        corr_results[name] = {}
+        for interval in intervals:
+            stats = calculate_correlation_statistics(aggregate_temporal_resolution(real, interval),
+                                                     aggregate_temporal_resolution(gen, interval))
+            corr_results[name][interval] = stats
+            for (i, j), s in stats.items():
+                rows.append({"variant": name, "interval_min": interval, "pair": f"{cols[i]} | {cols[j]}",
+                             **{k: v for k, v in s.items() if np.ndim(v) == 0}})
+    corr_table = pd.DataFrame(rows)
 
+    _, dcr_table = dcr_nndr_for_whole_traindataset(pipe, {"real": real, **gens}, split=split)
+    dcr_table["channel"] = dcr_table["channel"].map(dict(enumerate(cols)))
 
+    with pd.ExcelWriter(run_dir / "evaluation.xlsx", engine="openpyxl") as xl:
+        eval_table.reset_index().to_excel(xl, sheet_name="metrics", index=False)
+        corr_table.to_excel(xl, sheet_name="correlation", index=False)
+        dcr_table.to_excel(xl, sheet_name="dcr_nndr", index=False)
 
+    return eval_table, corr_results, dcr_table
 
 
 #plotting
@@ -558,7 +560,7 @@ def plot_window(df, run_id, window_start, target_cols, cond_groups, show_ctx=Tru
     real = w[w["sample_id"] == -1].sort_values("step")
     gen = w[w["sample_id"] >= 0]
     gen_ids = sorted(gen["sample_id"].unique())[:max_gen]
-
+    colors = plt.cm.Oranges(np.linspace(0.45, 0.9, len(gen_ids)))
     others = df[(df["window_id"] == real["window_id"].iloc[0]) & (df["sample_id"] == -1)
                & (df["run_id"] != run_id)]
 
@@ -571,19 +573,22 @@ def plot_window(df, run_id, window_start, target_cols, cond_groups, show_ctx=Tru
             col = cols[0]
             for n, sid in enumerate(gen_ids):
                 g = gen[gen["sample_id"] == sid].sort_values("step")
-                ax.plot(g["step"], g[col], color="tab:blue", lw=0.8, alpha=0.5,
+                ax.plot(g["step"], g[col], color=colors[n], lw=0.8, alpha=0.5,
                         label="generated" if n == 0 else None)
-            ax.plot(real["step"], real[col], color="tab:orange", lw=1.2, label="real")
+
+            ax.plot(real["step"], real[col], color="tab:blue", lw=1.2, label="real")
+
             if show_reps:
-                    for _, o in others.groupby("run_id"):
-                        o = o.sort_values("step")
-                        ax.plot(o["step"], o[col], color="tab:orange", lw=0.8, alpha=0.5)
+                for _, o in others.groupby("run_id"):
+                    o = o.sort_values("step")
+                    ax.plot(o["step"], o[col], color="tab:blue", lw=0.8, alpha=0.5)
 
             ctx_col = f"ctx_{col}"
             if show_ctx and ctx_col in real and bool(real["has_ctx"].iloc[0]):
                 c = real.dropna(subset=[ctx_col])
                 K = len(c)
-                ax.plot(c["step"].to_numpy() - K, c[ctx_col], color="gray", lw=2, label="context")
+                ax.plot(c["step"].to_numpy() - K, c[ctx_col],
+                        color="gray", lw=2, label="context")
             ax.axvline(0, color="k", ls=":", lw=1)
         else:
             if name == "occupancy":
@@ -603,8 +608,6 @@ def plot_window(df, run_id, window_start, target_cols, cond_groups, show_ctx=Tru
 
 def plot_year(df, run_id, target_cols, cond_groups=None, dynamic_cols=None, sample_ids=None,
               start=None, end=None, resample=None, show_windows=False, figsize=(8, 9)):
-    """resample: e.g. "1h" or "1D" to average before plotting (a year at 5 min is 100k points).
-    start/end: optional timestamps to zoom in. show_windows: draw a line at every window boundary."""
     d = df[df["run_id"] == run_id]
     if start is not None:
         d = d[d["ts"] >= pd.Timestamp(start)]
@@ -618,6 +621,7 @@ def plot_year(df, run_id, target_cols, cond_groups=None, dynamic_cols=None, samp
     real = d[d["sample_id"] == -1].set_index("ts")
     gens = {sid: g.set_index("ts") for sid, g in d[d["sample_id"] >= 0].groupby("sample_id")
             if sample_ids is None or sid in sample_ids}
+    colors = plt.cm.Oranges(np.linspace(0.45, 0.9, len(gens)))
     agg = (lambda s: s.resample(resample).mean()) if resample else (lambda s: s)
 
     panels = [(c, [c], True) for c in target_cols] + \
@@ -630,13 +634,22 @@ def plot_year(df, run_id, target_cols, cond_groups=None, dynamic_cols=None, samp
         if is_target:
             col = cols[0]
             for n, g in enumerate(gens.values()):
-                ax.plot(agg(g[col]), color="tab:blue", lw=0.8, alpha=0.6, zorder=0,
-                        label="generated" if n == 0 else None)
+                ax.plot(agg(g[col]), color=colors[n], lw=0.8, alpha=0.6,
+                        zorder=0, label="generated" if n == 0 else None)
             if not real.empty:
-                ax.plot(agg(real[col]), color="tab:orange", lw=1.0, zorder=1, label="real")
+                ax.plot(agg(real[col]), color="tab:blue", lw=1.0, zorder=1, label="real")
         else:
-            for col in cols:
-                ax.plot(agg(real[col]), label=col)
+            if name == "occupancy":
+                occ = agg(real[cols])
+                ax.stackplot(
+                    occ.index,
+                    *[occ[c] for c in cols],
+                    labels=cols,
+                    colors=["#239D8D", "#A8DADC"]
+                )
+            else:
+                for col in cols:
+                    ax.plot(agg(real[col]), label=col)
         for b in bounds:
             ax.axvline(b, color="k", lw=0.4, alpha=0.3)
         ax.set_ylabel(cols[0] if is_target else name)
@@ -680,12 +693,12 @@ def visualize_data_old(
         fig, axes = plt.subplots(1, figsize=(5, 4))
         axes.scatter(
             real_pca[:, 0], real_pca[:, 1],
-            color="C0", alpha=0.5, s=10, label="Real"
+            color="tab:blue", alpha=0.5, s=10, label="Real"
         )
 
         axes.scatter(
             gen_pca[:, 0], gen_pca[:, 1],
-            color="C1", alpha=0.5, s=10, label="Generated"
+            color="tab:orange", alpha=0.5, s=10, label="Generated"
         )
         axes.set_title("PCA")
         axes.set_xlabel("PC 1")
@@ -704,12 +717,12 @@ def visualize_data_old(
 
         axes.scatter(
             real_tsne[:, 0], real_tsne[:, 1],
-            color="C0", alpha=0.5, s=10, label="Real"
+            color="tab:blue", alpha=0.5, s=10, label="Real"
         )
 
         axes.scatter(
             gen_tsne[:, 0], gen_tsne[:, 1],
-            color="C1", alpha=0.5, s=10, label="Generated"
+            color="tab:orange", alpha=0.5, s=10, label="Generated"
         )
 
         axes.set_title("t-SNE")
@@ -721,7 +734,7 @@ def visualize_data_old(
         fig, axes = plt.subplots(1, figsize=(5, 4))
         sns.kdeplot(
             real.flatten(),
-            color="C0",
+            color="tab:blue",
             linewidth=2,
             label="Real",
             ax=axes
@@ -729,7 +742,7 @@ def visualize_data_old(
 
         sns.kdeplot(
             generated.flatten(),
-            color="C1",
+            color="tab:orange",
             linewidth=2,
             linestyle="--",
             label="Generated",
@@ -774,7 +787,7 @@ def plot_correlation_distr(corr_analysis_results, intervals=[1, 15, 60]):
 
             sns.kdeplot(
                 real_corrs,
-                color="C0",
+                color="tab:blue",
                 label="Real",
                 linewidth=2,
                 clip=(-1, 1),
@@ -783,7 +796,7 @@ def plot_correlation_distr(corr_analysis_results, intervals=[1, 15, 60]):
 
             sns.kdeplot(
                 gen_corrs,
-                color="C1",
+                color="tab:orange",
                 label="Generated",
                 linewidth=2,
                 linestyle="--",
@@ -799,5 +812,67 @@ def plot_correlation_distr(corr_analysis_results, intervals=[1, 15, 60]):
             ax.legend()
             ax.grid(alpha=0.2)
 
+    plt.tight_layout()
+    plt.show()
+
+def scatter_helper(ax, real_emb, gen_emb, labels=None, cmap=None):
+    if labels is None:
+        ax.scatter(*real_emb.T, color="tab:blue", alpha=0.5, s=10, label="Real")
+        ax.scatter(*gen_emb.T,  color="tab:orange", alpha=0.5, s=10, label="Generated")
+        return
+    uniq = np.unique(labels)
+    cmap = cmap or {lab: plt.get_cmap("tab10")(k % 10) for k, lab in enumerate(uniq)}
+    for lab in uniq:
+        m = labels == lab
+        ax.scatter(*real_emb[m].T, color=cmap[lab], alpha=0.6, s=10, marker="o",
+                   label=f"{lab} (n={m.sum()})")
+        ax.scatter(*gen_emb[m].T,  color=cmap[lab], alpha=0.6, s=14, marker="x")
+
+
+def visualize_data(real, generated, metric="tsne", labels=None, label_name=None,
+                   sample_no=1000, perplexity=30, random_state=42, bins=200, title=None, color_map=None):
+
+    sample_no = min(sample_no, len(real))
+    rng = np.random.default_rng(random_state)
+    idx = rng.permutation(len(real))[:sample_no]
+
+    real = real[idx].reshape(sample_no, -1)
+    generated = generated[idx].reshape(sample_no, -1)
+    labels = None if labels is None else np.asarray(labels)[idx]     # same permutation as the windows
+
+    fig, ax = plt.subplots(figsize=(5, 4))
+
+    if metric == "pca":
+        pca = PCA(n_components=2, random_state=random_state).fit(real)
+        scatter_helper(ax, pca.transform(real), pca.transform(generated), labels, color_map)
+        ax.set_title("PCA"); ax.set_xlabel("PC 1"); ax.set_ylabel("PC 2")
+
+    elif metric == "tsne":
+        emb = TSNE(n_components=2, perplexity=perplexity, learning_rate="auto",
+                   init="pca", random_state=random_state).fit_transform(np.concatenate([real, generated]))
+        scatter_helper(ax, emb[:sample_no], emb[sample_no:], labels, color_map)
+        ax.set_title("t-SNE"); ax.set_xticks([]); ax.set_yticks([])
+
+    elif metric == "distribution":
+        sns.kdeplot(real.ravel(), color="tab:blue", linewidth=2, label="Real", ax=ax, cut=0)
+        sns.kdeplot(generated.ravel(), color="tab:orange", linewidth=2, linestyle="--", label="Generated", ax=ax, cut=0)
+        ax.set_title("Marginal Distribution"); ax.set_xlabel("Value"); ax.set_ylabel("Density")
+
+    elif metric == "histogramm":
+        bins = np.linspace(0, real.max(), bins)
+        ax.hist(real.ravel(), bins=bins, density=True, histtype="step", label="real")
+        ax.hist(generated.ravel(), bins=bins, density=True, histtype="step", label="generated")
+        ax.set_yscale("log")
+        ax.set_xlabel("Value")
+        ax.set_ylabel("Density")
+
+    else:
+        raise ValueError(f"unknown metric {metric!r}")
+
+    ax.legend(fontsize=7)
+    if labels is not None:
+        ax.set_title(f"{ax.get_title()} by {label_name or 'label'} (o real, x generated)")
+    if title:
+        fig.suptitle(title)
     plt.tight_layout()
     plt.show()
