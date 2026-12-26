@@ -84,6 +84,11 @@ class DataConfig:
                     raise ValueError("seson is n group")
                 continue
 
+            if cols == "context":
+                if self.context_steps <= 0:
+                    raise ValueError("context group needs context_steps > 0")
+                continue
+
             problem_cols = [c for c in cols if c not in self.dynamic_cond_cols or c in seen]
             if problem_cols:
                 raise ValueError("col in multiple groups")
@@ -98,7 +103,10 @@ class DataConfig:
     @property
     def dyn_group_idx(self):
         n = len(self.dynamic_cond_cols)
-        return {name: [n, n + 1] if cols == "season" else [self.dynamic_cond_cols.index(c) for c in cols] for name, cols in self.cond_groups.items()}
+        s = n + (2 if self.use_season else 0)
+        special = {"season": [n, n + 1], "context": list(range(s, s + self.n_context))}
+        return {name: special[cols] if isinstance(cols, str) else [self.dynamic_cond_cols.index(c) for c in cols]
+                for name, cols in self.cond_groups.items()}
 
     @property
     def dyn_group_probs(self):

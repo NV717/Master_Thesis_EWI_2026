@@ -165,16 +165,14 @@ def p_losses(denoise_model, schedule,x_start, t, static_cat, static_cont,
 
     x_noisy = schedule.q_sample(x0=x_start, t=t, noise=noise)
 
-    ctx_mask = None
-
-    if boundary_weight is not None and dyn is not None and dyn.shape[1] > 0:
-        mask_idx = cond.ctx_mask_idx if cond is not None and cond.ctx_mask_idx is not None else dyn.shape[1] - 1
-        ctx_mask = dyn[:, mask_idx:mask_idx+1,:]
-
     if cond is not None:
         keep = cond.draw_dropout(static_cat) if drop else cond.keep_all(static_cat)
         dyn, static_cat, static_cont, static_bool = cond.apply(dyn, static_cat, static_cont, static_bool, keep)
 
+    ctx_mask = None
+    if boundary_weight is not None and dyn is not None and dyn.shape[1] > 0:
+        mask_idx = cond.ctx_mask_idx if cond is not None and cond.ctx_mask_idx is not None else dyn.shape[1] - 1
+        ctx_mask = dyn[:, mask_idx:mask_idx+1,:]
 
     predicted_noise = denoise_model(x_noisy, t, static_cat, static_cont, static_bool, dyn)
 

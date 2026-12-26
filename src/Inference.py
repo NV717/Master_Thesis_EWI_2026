@@ -18,7 +18,7 @@ def original_units(x, scaler, norm):
 @torch.inference_mode()
 def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, batch_size=32,
                      sampler="dpm", num_steps=50, seed=0, clip_range="auto",
-                     keep=None, device="cuda",edit=None, num_workers=0):
+                     keep=None, device="cuda",edit=None, num_workers=0, scale=1.0):
     cfg = pipe.cfg
     #todo boolean flag for validation sample
     length = cfg.window_length
@@ -48,7 +48,7 @@ def generate_windows(pipe, model, schedule, cond, split, index, n_samples=1, bat
         for s in range(n_samples):
             torch.manual_seed(seed + 10000 * i + s)
             x = sample1d(model, length, B, n_trgt_cols, schedule, **static, dyn=dyn, cond=cond,
-                         clip_range=clip_range, sampler=sampler, num_steps=num_steps, keep=keep)
+                         clip_range=clip_range, sampler=sampler, num_steps=num_steps, keep=keep, scale=scale)
 
             gen.append(original_units(x, pipe.target_scaler, batch["target_norm"]))
 
@@ -102,10 +102,10 @@ def read_extra(path, cols, cfg):
         ts = ts.resample(cfg.resolution).agg(agg)
     return ts
 
-# todo batch several runs together
 @torch.inference_mode()
 def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sampler="dpm",
-                   num_steps=100, seed=0, clip_range="auto", keep=None, device="cuda", outdir=None,extra_cols=(),postprocess=None):
+                   num_steps=100, seed=0, clip_range="auto", keep=None, device="cuda",
+                   outdir=None,extra_cols=(),postprocess=None, scale=1.0, batch_size=1):
     cfg = pipe.cfg
     window_length = cfg.window_length
     n_target_cols = len(cfg.target_cols)
@@ -118,22 +118,27 @@ def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sample
     year_by_run = pipe.split_dfs[split].set_index("run_id")["year"]
     frames = []
     meta = index.drop_duplicates("run_id").set_index("run_id")
+
     extra_cols = [c for c in extra_cols if c not in cfg.dynamic_cond_cols]
 
-    for run_id in tqdm(meta.index):
-        if outdir:
-            files = {sid: Path(outdir) / ("real" if sid == -1 else f"sample_{sid}") / f"{run_id}.parquet" for sid in range(-1, n_samples)}
-            if all(f.exists() for f in files.values()):
-                continue
+    def output_files(run_id):
+        return {sid: Path(outdir) / ("real" if sid == -1 else f"sample_{sid}") / f"{run_id}.parquet" for sid in
+                range(-1, n_samples)}
 
-        target, condition_raw, days, run_length = year_conditions(ds, run_id, path_by_run[run_id], window_length)
-        dyn_days = [d.repeat(n_samples, 1, 1).to(device) for d in days]
-        stat_vals = prep["static"][run_id]
-        static_cat=stat_vals["categorical"].unsqueeze(dim=0).repeat(n_samples, 1).to(device)
-        static_cont=stat_vals["continuous"].unsqueeze(dim=0).repeat(n_samples, 1).to(device)
-        static_bool=stat_vals["boolean"].unsqueeze(dim=0).repeat(n_samples, 1).to(device)
+    run_ids = list(meta.index)
+    for start in tqdm(range(0, len(run_ids), batch_size), desc="batches"):
+        batch = run_ids[start:start + batch_size]
+        if outdir and all(f.exists() for r in batch for f in output_files(r).values()):
+            continue
 
-        torch.manual_seed(seed + zlib.crc32(run_id.encode())) #todo use hashlib insted?
+        series = [year_conditions(ds, r, path_by_run[r], window_length) for r in batch]
+        n_days = max(len(days) for _, _, days, _ in series)
+        dyn_days = [torch.cat([days[min(d, len(days) - 1)].repeat(n_samples, 1, 1) for _, _, days, _ in series]) for d in range(n_days)]
+        static_cat, static_cont, static_bool = (torch.cat([prep["static"][r][key].unsqueeze(dim=0).repeat(n_samples, 1) for r in batch]).to(device) for key in ("categorical", "continuous", "boolean"))
+
+        torch.manual_seed(seed + zlib.crc32("|".join(batch).encode()))
+
+
 
         y = sample_year(model,
                         schedule,
@@ -150,33 +155,39 @@ def generate_years(pipe, model, schedule, cond, split, index,n_samples=8, sample
                         cond=cond,
                         sampler=sampler,
                         num_steps=num_steps,
-                        keep=keep)
+                        keep=keep,
+                        scale=scale)
 
-        gen = (invert_scaler(y, pipe.target_scaler) * torch.from_numpy(ds.target_norm[run_id]))[..., :run_length].numpy()
+        for k, run_id in enumerate(batch):
+            target, condition_raw, _, run_length = series[k]
+            y_run = y[k * n_samples:(k + 1) * n_samples]
+            gen = (invert_scaler(y_run, pipe.target_scaler) * torch.from_numpy(ds.target_norm[run_id]))[..., :run_length].numpy()
 
-        ts = pd.date_range(f"{year_by_run[run_id]}-01-01", periods=run_length, freq=cfg.resolution)
-        df = output_df(run_id, ts, window_length, condition_raw, [(-1, target), *enumerate(gen)], cfg)
 
-        for c in ("pair_id", "rep"):
-            if c in meta.columns:
-                df[c] = np.int16(meta.at[run_id, c])
+            ts = pd.date_range(f"{year_by_run[run_id]}-01-01", periods=run_length, freq=cfg.resolution)
+            df = output_df(run_id, ts, window_length, condition_raw, [(-1, target), *enumerate(gen)], cfg)
 
-        if extra_cols:
-            ex = read_extra(path_by_run[run_id], extra_cols, cfg)
-            assert len(ex) == run_length, f"{run_id}: extra series length {len(ex)} != {run_length}"
-            df[extra_cols] = np.tile(ex.to_numpy(np.float32),
-                                     (n_samples + 1, 1))  # same real series for every sample_id
+            for c in ("pair_id", "rep"):
+                if c in meta.columns:
+                    df[c] = np.int16(meta.at[run_id, c])
 
-        if postprocess is not None:
-            df = postprocess(df)
+            if extra_cols:
+                ex = read_extra(path_by_run[run_id], extra_cols, cfg)
+                assert len(ex) == run_length, f"{run_id}: extra series length {len(ex)} != {run_length}"
+                df[extra_cols] = np.tile(ex.to_numpy(np.float32),
+                                         (n_samples + 1, 1))  # same real series for every sample_id
 
-        if outdir is None:
-            frames.append(df)
-            continue
+            if postprocess is not None:
+                df = postprocess(df)
 
-        for sid, year in df.assign(timestamp=df["ts"]).groupby("sample_id"):
-            files[sid].parent.mkdir(parents=True, exist_ok=True)
-            year.to_parquet(files[sid], compression="zstd", index=False)
+            if outdir is None:
+                frames.append(df)
+                continue
+
+            files = output_files(run_id)
+            for sid, year in df.assign(timestamp=df["ts"]).groupby("sample_id"):
+                files[sid].parent.mkdir(parents=True, exist_ok=True)
+                year.to_parquet(files[sid], compression="zstd", index=False)
 
     if outdir is None:
         return pd.concat(frames, ignore_index=True)
@@ -208,7 +219,8 @@ def write_inference(df, root, *, meta):
 
 @torch.inference_mode()
 def custom_sampling(pipe, model, schedule, cond, params, dynamic, n_samples=8, drop=(), name="custom",
-                    sampler="dpm", num_steps=50, seed=0,context=None ,clip_range="auto", strict=True, device="cuda"):
+                    sampler="dpm", num_steps=50, seed=0,context=None ,clip_range="auto", strict=True, device="cuda",
+                    scale=1.0):
     cfg = pipe.cfg
     window_length = cfg.window_length
     n_trgt_cols = len(cfg.target_cols)
@@ -236,12 +248,13 @@ def custom_sampling(pipe, model, schedule, cond, params, dynamic, n_samples=8, d
                        keep=conditions["keep"] or None,
                        init_ctx=conditions["init_ctx"],
                     sampler=sampler,
-                       num_steps=num_steps)
+                       num_steps=num_steps,
+                       scale=scale,)
 
     gen = (invert_scaler(year, pipe.target_scaler) * torch.from_numpy(conditions["target_norm"]))[..., :conditions["n_steps"]].numpy()
 
     shown = conditions["dynamic"].copy()
-    dropped_cols = [col for g in drop if g in cfg.cond_groups and g != "season" for col in cfg.cond_groups[g]]
+    dropped_cols = [col for g in drop if g in cfg.cond_groups and not isinstance(cfg.cond_groups[g], str) for col in cfg.cond_groups[g]]
     if dropped_cols:
         shown[dropped_cols] = np.nan  # placeholders are not real values
 

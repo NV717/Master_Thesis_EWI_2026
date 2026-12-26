@@ -202,7 +202,8 @@ class DataPipeline:
         if unknown:
             raise ValueError(f"unknown groups {unknown}, allowed: {[*cfg.cond_groups, 'static_cat', 'static_cont']}")
 
-        dropped_cols = [c for g in drop if g in cfg.cond_groups and g != "season" for c in cfg.cond_groups[g]]
+        dropped_cols = [c for g in drop if g in cfg.cond_groups and not isinstance(cfg.cond_groups[g], str) for c in cfg.cond_groups[g]]
+
         extra = set(dynamic.columns) - set(cfg.dynamic_cond_cols)
         if extra:
             raise ValueError(f"unknown dynamic columns {extra}")
